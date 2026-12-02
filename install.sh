@@ -82,8 +82,8 @@ BRB_VIDEO_LOOP="true"
 CLOUD_BRB_TIMEOUT="300"
 OBS_BRIDGE_BITRATE="4500"
 OBS_BRIDGE_PROFILE=""
-OBS_BRIDGE_RES="1920x1080"
-OBS_BRIDGE_FPS="30"
+OBS_BRIDGE_RES="1280x720"
+OBS_BRIDGE_FPS="60"
 OBS_BRIDGE_PRESET="ultrafast"
 OBS_BRIDGE_X264_PROFILE="baseline"
 OBS_BRIDGE_THREADS="2"
@@ -130,9 +130,9 @@ get_obs_profile_label() {
     case "${1:-$OBS_BRIDGE_PROFILE}" in
         epyc_1core_1080p60) echo "AMD EPYC 1-Core 1080p60" ;;
         vps_1core_1080p30)  echo "VPS 1-Core Smooth 1080p30" ;;
-        vps_1core_720p60)   echo "VPS 1-Core Zero-Drop 720p60" ;;
+        vps_1core_720p60)   echo "VPS 1-Core Smooth 720p60" ;;
         vps_1core_720p30)   echo "VPS 1-Core Ultra-Light 720p30" ;;
-        vps_2core_1080p60)  echo "VPS 2-Core Balanced 1080p60" ;;
+        vps_2core_1080p60)  echo "VPS 2-Core Smooth 1080p60" ;;
         vps_4core_1080p60)  echo "VPS 4+ Core HQ 1080p60" ;;
         *)                  echo "Custom" ;;
     esac
@@ -158,9 +158,10 @@ apply_auto_obs_profile() {
         OBS_BRIDGE_THREADS="2"
         OBS_BRIDGE_BITRATE="6000"
     else
-        OBS_BRIDGE_PROFILE="vps_1core_1080p30"
-        OBS_BRIDGE_RES="1920x1080"
-        OBS_BRIDGE_FPS="30"
+        # True 60fps tuned for 1-vCPU software OpenGL + x264 headroom
+        OBS_BRIDGE_PROFILE="vps_1core_720p60"
+        OBS_BRIDGE_RES="1280x720"
+        OBS_BRIDGE_FPS="60"
         OBS_BRIDGE_PRESET="ultrafast"
         OBS_BRIDGE_X264_PROFILE="baseline"
         OBS_BRIDGE_THREADS="2"
@@ -260,8 +261,8 @@ sync_and_preserve_installation() {
         apply_auto_obs_profile
     fi
     [ -z "$OBS_BRIDGE_BITRATE" ] && OBS_BRIDGE_BITRATE="4500"
-    [ -z "$OBS_BRIDGE_RES" ] && OBS_BRIDGE_RES="1920x1080"
-    [ -z "$OBS_BRIDGE_FPS" ] && OBS_BRIDGE_FPS="30"
+    [ -z "$OBS_BRIDGE_RES" ] && OBS_BRIDGE_RES="1280x720"
+    [ -z "$OBS_BRIDGE_FPS" ] && OBS_BRIDGE_FPS="60"
     [ -z "$OBS_BRIDGE_PRESET" ] && OBS_BRIDGE_PRESET="ultrafast"
     [ -z "$OBS_BRIDGE_X264_PROFILE" ] && OBS_BRIDGE_X264_PROFILE="baseline"
     [ -z "$OBS_BRIDGE_THREADS" ] && OBS_BRIDGE_THREADS="2"
@@ -964,14 +965,14 @@ select_obs_performance_profile() {
     echo -e "Detected Host CPU: ${CYAN}${HOST_CPU} (${HOST_CORES} vCPU)${NC}"
     echo -e "Active Profile:    ${YELLOW}$(get_obs_profile_label) [${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps | ${OBS_BRIDGE_PRESET} | ${OBS_BRIDGE_X264_PROFILE} | ${OBS_BRIDGE_THREADS}T | ${OBS_BRIDGE_BITRATE}kbps]${NC}"
     if [ "$HOST_CORES" -le 1 ]; then
-        echo -e "${YELLOW}Recommended for 1 vCPU (zero video jitter): Profile 2 (1080p30) or Profile 3 (720p60).${NC}"
+        echo -e "${YELLOW}Recommended for smooth 60fps on 1 vCPU: Profile 3 (720p60). Use Profile 1 for 1080p60 (check frame_ms < 16.7ms).${NC}"
     fi
     echo ""
     echo "  1) AMD EPYC 1-Core 1080p60               - 1920x1080 @ 60fps | ultrafast | baseline | 2T | 6000 kbps"
-    echo "  2) VPS 1-Core Smooth 1080p30 (1vCPU Rec) - 1920x1080 @ 30fps | ultrafast | baseline | 2T | 4500 kbps"
-    echo "  3) VPS 1-Core Zero-Drop 720p60           - 1280x720  @ 60fps | ultrafast | baseline | 2T | 4500 kbps"
+    echo "  2) VPS 1-Core Smooth 1080p30             - 1920x1080 @ 30fps | ultrafast | baseline | 2T | 4500 kbps"
+    echo "  3) VPS 1-Core Smooth 720p60 (1vCPU 60fps)- 1280x720  @ 60fps | ultrafast | baseline | 2T | 4500 kbps"
     echo "  4) VPS 1-Core Ultra-Light 720p30         - 1280x720  @ 30fps | ultrafast | main     | 2T | 3500 kbps"
-    echo "  5) VPS 2-Core Balanced 1080p60           - 1920x1080 @ 60fps | ultrafast | main     | 2T | 6000 kbps"
+    echo "  5) VPS 2-Core Smooth 1080p60 (2vCPU Rec) - 1920x1080 @ 60fps | ultrafast | main     | 2T | 6000 kbps"
     echo "  6) VPS 4+ Core High-Quality 1080p60      - 1920x1080 @ 60fps | superfast | high     | 4T | 6000 kbps"
     echo "  7) Custom Profile (Manual Resolution / FPS / Preset / Threads)"
     echo "  8) Back"
@@ -1012,7 +1013,7 @@ select_obs_performance_profile() {
             OBS_BRIDGE_THREADS="2"
             OBS_BRIDGE_BITRATE="4500"
             save_config
-            echo -e "${GREEN}Applied VPS 1-Core Zero-Drop 720p60 profile.${NC}"
+            echo -e "${GREEN}Applied VPS 1-Core Smooth 720p60 profile.${NC}"
             sleep 1
             ;;
         4)
@@ -1036,7 +1037,7 @@ select_obs_performance_profile() {
             OBS_BRIDGE_THREADS="2"
             OBS_BRIDGE_BITRATE="6000"
             save_config
-            echo -e "${GREEN}Applied VPS 2-Core Balanced 1080p60 profile.${NC}"
+            echo -e "${GREEN}Applied VPS 2-Core Smooth 1080p60 profile.${NC}"
             sleep 1
             ;;
         6)
@@ -1283,7 +1284,6 @@ src_path = pathlib.Path(sys.argv[1])
 out_path = pathlib.Path(sys.argv[2])
 raw_lines = src_path.read_text(encoding="utf-8", errors="ignore").splitlines()
 
-# Group backslash-continued lines into logical Dockerfile blocks
 blocks = []
 buf = []
 for line in raw_lines:
@@ -1448,8 +1448,8 @@ OBS_SCENE_BRB = os.environ.get("OBS_SCENE_BRB", "brb")
 BRB_VIDEO_URL = os.environ.get("BRB_VIDEO_URL", "https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4")
 BRB_VIDEO_LOOP = os.environ.get("BRB_VIDEO_LOOP", "true")
 OBS_BRIDGE_BITRATE = int(os.environ.get("OBS_BRIDGE_BITRATE", "4500"))
-OBS_BRIDGE_RES = os.environ.get("OBS_BRIDGE_RES", "1920x1080")
-OBS_BRIDGE_FPS = int(os.environ.get("OBS_BRIDGE_FPS", "30"))
+OBS_BRIDGE_RES = os.environ.get("OBS_BRIDGE_RES", "1280x720")
+OBS_BRIDGE_FPS = int(os.environ.get("OBS_BRIDGE_FPS", "60"))
 OBS_BRIDGE_PRESET = os.environ.get("OBS_BRIDGE_PRESET", "ultrafast")
 OBS_BRIDGE_X264_PROFILE = os.environ.get("OBS_BRIDGE_X264_PROFILE", "baseline")
 OBS_BRIDGE_THREADS = max(1, int(os.environ.get("OBS_BRIDGE_THREADS", "2")))
@@ -1464,7 +1464,7 @@ try:
     if res_w < 320 or res_h < 240:
         raise ValueError
 except Exception:
-    res_w, res_h = 1920, 1080
+    res_w, res_h = 1280, 720
 
 
 def is_valid_cached_mp4(path):
@@ -1535,7 +1535,7 @@ for ini_name in ("global.ini", "user.ini"):
     with open(os.path.join(obs_root, ini_name), "w", encoding="utf-8") as f:
         cfg.write(f, space_around_delimiters=False)
 
-# 2. OBS Encoding Profile (Smooth CFR video pacing; Audio untouched)
+# 2. OBS Encoding Profile (Explicit 60fps video clock + smooth pacing; Audio untouched)
 audio_bitrate = "128" if OBS_BRIDGE_THREADS <= 1 else "160"
 
 basic_ini = configparser.ConfigParser()
@@ -1548,6 +1548,9 @@ basic_ini["Video"] = {
     "OutputCY": str(res_h),
     "FPSType": "0",
     "FPSCommon": str(OBS_BRIDGE_FPS),
+    "FPSInt": str(OBS_BRIDGE_FPS),
+    "FPSNum": str(OBS_BRIDGE_FPS),
+    "FPSDen": "1",
     "ScaleType": "bilinear",
     "ColorFormat": "NV12",
     "ColorSpace": "709",
@@ -1577,11 +1580,10 @@ basic_ini["Audio"] = {
 with open(os.path.join(profile_dir, "basic.ini"), "w", encoding="utf-8") as f:
     basic_ini.write(f, space_around_delimiters=False)
 
-# Smooth frame-paced x264 configuration:
-# - No tune=zerolatency (prevents 2-second keyframe stalls)
-# - rc-lookahead=10 smooths VBV bit allocation across keyframes
-# - force-cfr=1 + nal-hrd=cbr prevents timestamp jitter on software rendering
-# - Minimum 2 frame threads overlaps frame prep even on 1 vCPU; scales up on multi-core hosts
+# Ultra-low-CPU 60fps x264 options:
+# - rc-lookahead=0 & sync-lookahead=0 eliminate lookahead stalls on ultrafast
+# - No nal-hrd=cbr filler overhead
+# - force-cfr=1 enforces steady 60fps output timestamps
 host_cores = os.cpu_count() or 1
 effective_x264_threads = max(2, OBS_BRIDGE_THREADS, min(host_cores, 4))
 
@@ -1589,7 +1591,8 @@ if host_cores <= 1:
     x264_opts = [
         f"threads={effective_x264_threads}",
         "sliced-threads=0",
-        "rc-lookahead=10",
+        "sync-lookahead=0",
+        "rc-lookahead=0",
         "bframes=0",
         "scenecut=0",
         "aq-mode=0",
@@ -1602,21 +1605,20 @@ if host_cores <= 1:
         "partitions=none",
         "8x8dct=0",
         "psy=0",
-        "nal-hrd=cbr",
         "force-cfr=1",
     ]
 else:
     x264_opts = [
         f"threads={effective_x264_threads}",
         "sliced-threads=0",
-        "rc-lookahead=15",
+        "sync-lookahead=0",
+        "rc-lookahead=0",
         "bframes=0",
         "scenecut=0",
         "aq-mode=0",
         "mbtree=0",
         "weightp=0",
         "ref=1",
-        "nal-hrd=cbr",
         "force-cfr=1",
     ]
 
@@ -1779,8 +1781,9 @@ scene_collection = {
                 "is_local_file": False,
                 "input": ingest_url,
                 "input_format": "flv",
-                "ffmpeg_options": "rtmp_live=live rtmp_buffer=500",
-                "buffering_mb": 4,
+                "ffmpeg_options": "rtmp_live=live",
+                "buffering_mb": 1,
+                "speed_percent": 100,
                 "reconnect_delay_sec": 1,
                 "restart_on_activate": True,
                 "close_when_inactive": True,
@@ -1841,7 +1844,7 @@ scene_collection = {
 with open(os.path.join(scenes_dir, "CookieRTMPS.json"), "w", encoding="utf-8") as f:
     json.dump(scene_collection, f, indent=2)
 
-# 5. Local Nginx-RTMP Ingest Receiver (interleave on + 500ms buflen delivers monotonic video DTS to OBS)
+# 5. Local Nginx-RTMP Ingest Receiver (pure passthrough: no re-interleave or sync timestamp drops)
 allow_rules = "            allow publish 127.0.0.1;\n"
 ip_entries = []
 for raw_ip in ACCEPTED_IP.replace(",", " ").split():
@@ -1876,7 +1879,6 @@ rtmp {{
     server {{
         listen {PORT_RTMP};
         chunk_size {CHUNK_SIZE};
-        buflen 500ms;
         timeout 10s;
         ping 5s;
         ping_timeout 5s;
@@ -1885,10 +1887,9 @@ rtmp {{
             live on;
             record off;
             meta copy;
-            interleave on;
+            interleave off;
             wait_key on;
             wait_video on;
-            sync 300ms;
             drop_idle_publisher 5s;
 {allow_rules}{on_publish_directive}            allow play 127.0.0.1;
             deny play all;
@@ -1898,8 +1899,7 @@ rtmp {{
             live on;
             record off;
             meta copy;
-            interleave on;
-            sync 300ms;
+            interleave off;
             drop_idle_publisher 5s;
 {allow_rules}{on_publish_directive}            push rtmp://{RELAY_HOST}:{INTERNAL_RTMP_PORT}/vertical;
         }}
@@ -2212,6 +2212,7 @@ class OBSClient:
         out = stream_res.get("responseData", {})
         return {
             "fps": float(st.get("activeFps", 0.0)),
+            "frame_ms": float(st.get("averageFrameRenderTime", 0.0)),
             "cpu": float(st.get("cpuUsage", 0.0)),
             "render_drop": int(st.get("renderSkippedFrames", 0)),
             "encode_drop": int(st.get("outputSkippedFrames", 0)),
@@ -2253,8 +2254,9 @@ class OBSClient:
                     "is_local_file": False,
                     "input": target_url,
                     "input_format": "flv",
-                    "ffmpeg_options": "rtmp_live=live rtmp_buffer=500",
-                    "buffering_mb": 4,
+                    "ffmpeg_options": "rtmp_live=live",
+                    "buffering_mb": 1,
+                    "speed_percent": 100,
                     "reconnect_delay_sec": 1,
                     "restart_on_activate": True,
                     "close_when_inactive": True,
@@ -2513,7 +2515,7 @@ async def run_controller():
                     tel = await obs.get_live_telemetry()
                     print(
                         f"[NOALBS] LIVE stats | ingest={kbps:.0f}kbps {eff_fps:.0f}fps | "
-                        f"OBS={tel['fps']:.1f}fps cpu={tel['cpu']:.1f}% "
+                        f"OBS={tel['fps']:.1f}fps frame_ms={tel['frame_ms']:.1f}ms cpu={tel['cpu']:.1f}% "
                         f"render_drop={tel['render_drop']} encode_drop={tel['encode_drop']} net_drop={tel['net_drop']}",
                         flush=True,
                     )
@@ -2769,9 +2771,10 @@ async def main():
 
         stats, _ = await call("GetStats")
         fps = stats.get("activeFps", 0.0)
+        frame_ms = stats.get("averageFrameRenderTime", 0.0)
         cpu = stats.get("cpuUsage", 0.0)
         render_skipped = stats.get("renderSkippedFrames", 0)
-        print(f"OK:OBS_STATS:fps={fps:.1f},cpu={cpu:.1f}%,render_skipped={render_skipped}")
+        print(f"OK:OBS_STATS:fps={fps:.1f},frame_ms={frame_ms:.1f}ms,cpu={cpu:.1f}%,render_skipped={render_skipped}")
 
         if not is_live_publishing():
             st_data, _ = await call("GetStreamStatus")
@@ -3545,8 +3548,8 @@ if p.exists():
         local HOST_VCPUS
         HOST_VCPUS=$(nproc 2>/dev/null || echo "1")
         if [ "$HOST_VCPUS" -le 1 ] && [ "$OBS_BRIDGE_RES" == "1920x1080" ] && [ "$OBS_BRIDGE_FPS" -ge 60 ]; then
-            echo -e "${YELLOW}Notice: Host has ${HOST_VCPUS} vCPU and saved profile is 1080p60. Software 1080p60 on 1 core can drop video frames.${NC}"
-            echo -e "${YELLOW}Switch to Profile 2 (1080p30) or Profile 3 (720p60) in Option 8 -> 11 for zero-jitter video on 1 vCPU.${NC}"
+            echo -e "${YELLOW}Notice: Host has ${HOST_VCPUS} vCPU with 1080p60 enabled. Check Option 12 -> 2 for frame_ms < 16.7ms and 0 render/encode drops.${NC}"
+            echo -e "${YELLOW}If 1 vCPU drops frames at 1080p60, switch to Profile 3 (720p60) in Option 8 -> 11 for locked 60fps.${NC}"
         fi
 
         generate_lightweight_obs_bridge
