@@ -81,8 +81,8 @@ BRB_VIDEO_URL="https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4"
 BRB_VIDEO_LOOP="true"
 CLOUD_BRB_TIMEOUT="300"
 OBS_BRIDGE_BITRATE="4500"
-OBS_BRIDGE_PROFILE="hostinger_kvm2_720p60"
-OBS_BRIDGE_RES="1280x720"
+OBS_BRIDGE_PROFILE="hostinger_kvm2_1080p60_4500"
+OBS_BRIDGE_RES="1920x1080"
 OBS_BRIDGE_FPS="60"
 OBS_BRIDGE_PRESET="ultrafast"
 OBS_BRIDGE_X264_PROFILE="baseline"
@@ -128,13 +128,13 @@ get_server_ip() {
 
 get_obs_profile_label() {
     case "${1:-$OBS_BRIDGE_PROFILE}" in
-        hostinger_kvm2_720p60)  echo "Hostinger KVM 2 720p60 (4500k)" ;;
-        hostinger_kvm2_1080p30) echo "Hostinger KVM 2 1080p30 (4500k)" ;;
-        hostinger_kvm2_1080p60) echo "Hostinger KVM 2 1080p60 (4500k)" ;;
-        vps_1core_720p60)       echo "VPS 1-Core 720p60 (4500k)" ;;
-        vps_1core_720p30)       echo "VPS 1-Core Ultra-Light 720p30" ;;
-        vps_4core_1080p60)      echo "Hostinger KVM 4+ 1080p60" ;;
-        *)                      echo "Custom" ;;
+        hostinger_kvm2_1080p60_4500) echo "Hostinger KVM 2 1080p60 (4500k)" ;;
+        hostinger_kvm2_720p60_4500)  echo "Hostinger KVM 2 720p60 (4500k)" ;;
+        hostinger_kvm2_1080p30)      echo "Hostinger KVM 2 1080p30 (4500k)" ;;
+        vps_1core_720p60)            echo "VPS 1-Core 720p60 (4500k)" ;;
+        vps_1core_720p30)            echo "VPS 1-Core Ultra-Light 720p30" ;;
+        vps_4core_1080p60)           echo "Hostinger KVM 4+ 1080p60" ;;
+        *)                           echo "Custom" ;;
     esac
 }
 
@@ -149,21 +149,13 @@ apply_auto_obs_profile() {
         OBS_BRIDGE_X264_PROFILE="high"
         OBS_BRIDGE_THREADS="4"
         OBS_BRIDGE_BITRATE="4500"
-    elif [ "$cores" -ge 2 ]; then
-        OBS_BRIDGE_PROFILE="hostinger_kvm2_720p60"
-        OBS_BRIDGE_RES="1280x720"
+    else
+        OBS_BRIDGE_PROFILE="hostinger_kvm2_1080p60_4500"
+        OBS_BRIDGE_RES="1920x1080"
         OBS_BRIDGE_FPS="60"
         OBS_BRIDGE_PRESET="ultrafast"
         OBS_BRIDGE_X264_PROFILE="baseline"
         OBS_BRIDGE_THREADS="2"
-        OBS_BRIDGE_BITRATE="4500"
-    else
-        OBS_BRIDGE_PROFILE="vps_1core_720p60"
-        OBS_BRIDGE_RES="1280x720"
-        OBS_BRIDGE_FPS="60"
-        OBS_BRIDGE_PRESET="ultrafast"
-        OBS_BRIDGE_X264_PROFILE="baseline"
-        OBS_BRIDGE_THREADS="1"
         OBS_BRIDGE_BITRATE="4500"
     fi
 }
@@ -246,7 +238,7 @@ sync_and_preserve_installation() {
         found_config="$CONFIG_FILE"
     fi
 
-    # Normalize defaults / migrate legacy profiles to Hostinger KVM 2 4500 kbps 60fps tuning
+    # Normalize defaults / migrate prior profiles to Hostinger KVM 2 1080p60 @ 4500 kbps
     [ -z "$OBS_SCENE_LIVE" ] && OBS_SCENE_LIVE="main"
     [ -z "$OBS_SCENE_BRB" ] && OBS_SCENE_BRB="brb"
     [ -z "$LOW_BITRATE" ] && LOW_BITRATE="1000"
@@ -256,11 +248,16 @@ sync_and_preserve_installation() {
     [ -z "$BRB_VIDEO_LOOP" ] && BRB_VIDEO_LOOP="true"
     [ -z "$CLOUD_BRB_TIMEOUT" ] && CLOUD_BRB_TIMEOUT="300"
 
-    if [ -z "$OBS_BRIDGE_PROFILE" ] || [ "$OBS_BRIDGE_PROFILE" == "epyc_1core_1080p60" ] || [ "$OBS_BRIDGE_PROFILE" == "vps_2core_1080p60" ] || [ "$OBS_BRIDGE_PROFILE" == "vps_1core_1080p30" ]; then
+    if [ -z "$OBS_BRIDGE_PROFILE" ] \
+       || [ "$OBS_BRIDGE_PROFILE" == "epyc_1core_1080p60" ] \
+       || [ "$OBS_BRIDGE_PROFILE" == "vps_2core_1080p60" ] \
+       || [ "$OBS_BRIDGE_PROFILE" == "vps_1core_1080p30" ] \
+       || [ "$OBS_BRIDGE_PROFILE" == "hostinger_kvm2_720p60" ] \
+       || [ "$OBS_BRIDGE_PROFILE" == "hostinger_kvm2_1080p60" ]; then
         apply_auto_obs_profile
     fi
     [ -z "$OBS_BRIDGE_BITRATE" ] && OBS_BRIDGE_BITRATE="4500"
-    [ -z "$OBS_BRIDGE_RES" ] && OBS_BRIDGE_RES="1280x720"
+    [ -z "$OBS_BRIDGE_RES" ] && OBS_BRIDGE_RES="1920x1080"
     [ -z "$OBS_BRIDGE_FPS" ] && OBS_BRIDGE_FPS="60"
     [ -z "$OBS_BRIDGE_PRESET" ] && OBS_BRIDGE_PRESET="ultrafast"
     [ -z "$OBS_BRIDGE_X264_PROFILE" ] && OBS_BRIDGE_X264_PROFILE="baseline"
@@ -964,9 +961,9 @@ select_obs_performance_profile() {
     echo -e "Detected Host CPU: ${CYAN}${HOST_CPU} (${HOST_CORES} vCPU)${NC}"
     echo -e "Active Profile:    ${YELLOW}$(get_obs_profile_label) [${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps | ${OBS_BRIDGE_PRESET} | ${OBS_BRIDGE_X264_PROFILE} | ${OBS_BRIDGE_THREADS}T | ${OBS_BRIDGE_BITRATE}kbps]${NC}"
     echo ""
-    echo "  1) Hostinger KVM 2 Smooth 720p60 (Rec)  - 1280x720  @ 60fps | ultrafast | baseline | 2T | 4500 kbps"
-    echo "  2) Hostinger KVM 2 Smooth 1080p30       - 1920x1080 @ 30fps | ultrafast | baseline | 2T | 4500 kbps"
-    echo "  3) Hostinger KVM 2 1080p60 (High Load)  - 1920x1080 @ 60fps | ultrafast | baseline | 2T | 4500 kbps"
+    echo "  1) Hostinger KVM 2 1080p60 (Default)    - 1920x1080 @ 60fps | ultrafast | baseline | 2T | 4500 kbps"
+    echo "  2) Hostinger KVM 2 Smooth 720p60        - 1280x720  @ 60fps | ultrafast | baseline | 2T | 4500 kbps"
+    echo "  3) Hostinger KVM 2 Smooth 1080p30       - 1920x1080 @ 30fps | ultrafast | baseline | 2T | 4500 kbps"
     echo "  4) VPS 1-Core 720p60                    - 1280x720  @ 60fps | ultrafast | baseline | 1T | 4500 kbps"
     echo "  5) VPS 1-Core Ultra-Light 720p30        - 1280x720  @ 30fps | ultrafast | baseline | 1T | 3500 kbps"
     echo "  6) Hostinger KVM 4+ HQ 1080p60          - 1920x1080 @ 60fps | superfast | high     | 4T | 6000 kbps"
@@ -977,7 +974,19 @@ select_obs_performance_profile() {
 
     case $prof_opt in
         1)
-            OBS_BRIDGE_PROFILE="hostinger_kvm2_720p60"
+            OBS_BRIDGE_PROFILE="hostinger_kvm2_1080p60_4500"
+            OBS_BRIDGE_RES="1920x1080"
+            OBS_BRIDGE_FPS="60"
+            OBS_BRIDGE_PRESET="ultrafast"
+            OBS_BRIDGE_X264_PROFILE="baseline"
+            OBS_BRIDGE_THREADS="2"
+            OBS_BRIDGE_BITRATE="4500"
+            save_config
+            echo -e "${GREEN}Applied Hostinger KVM 2 1080p60 (4500 kbps) profile.${NC}"
+            sleep 1
+            ;;
+        2)
+            OBS_BRIDGE_PROFILE="hostinger_kvm2_720p60_4500"
             OBS_BRIDGE_RES="1280x720"
             OBS_BRIDGE_FPS="60"
             OBS_BRIDGE_PRESET="ultrafast"
@@ -988,7 +997,7 @@ select_obs_performance_profile() {
             echo -e "${GREEN}Applied Hostinger KVM 2 Smooth 720p60 (4500 kbps) profile.${NC}"
             sleep 1
             ;;
-        2)
+        3)
             OBS_BRIDGE_PROFILE="hostinger_kvm2_1080p30"
             OBS_BRIDGE_RES="1920x1080"
             OBS_BRIDGE_FPS="30"
@@ -998,18 +1007,6 @@ select_obs_performance_profile() {
             OBS_BRIDGE_BITRATE="4500"
             save_config
             echo -e "${GREEN}Applied Hostinger KVM 2 Smooth 1080p30 (4500 kbps) profile.${NC}"
-            sleep 1
-            ;;
-        3)
-            OBS_BRIDGE_PROFILE="hostinger_kvm2_1080p60"
-            OBS_BRIDGE_RES="1920x1080"
-            OBS_BRIDGE_FPS="60"
-            OBS_BRIDGE_PRESET="ultrafast"
-            OBS_BRIDGE_X264_PROFILE="baseline"
-            OBS_BRIDGE_THREADS="2"
-            OBS_BRIDGE_BITRATE="4500"
-            save_config
-            echo -e "${GREEN}Applied Hostinger KVM 2 1080p60 (4500 kbps) profile.${NC}"
             sleep 1
             ;;
         4)
@@ -1444,7 +1441,7 @@ OBS_SCENE_BRB = os.environ.get("OBS_SCENE_BRB", "brb")
 BRB_VIDEO_URL = os.environ.get("BRB_VIDEO_URL", "https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4")
 BRB_VIDEO_LOOP = os.environ.get("BRB_VIDEO_LOOP", "true")
 OBS_BRIDGE_BITRATE = int(os.environ.get("OBS_BRIDGE_BITRATE", "4500"))
-OBS_BRIDGE_RES = os.environ.get("OBS_BRIDGE_RES", "1280x720")
+OBS_BRIDGE_RES = os.environ.get("OBS_BRIDGE_RES", "1920x1080")
 OBS_BRIDGE_FPS = int(os.environ.get("OBS_BRIDGE_FPS", "60"))
 OBS_BRIDGE_PRESET = os.environ.get("OBS_BRIDGE_PRESET", "ultrafast")
 OBS_BRIDGE_X264_PROFILE = os.environ.get("OBS_BRIDGE_X264_PROFILE", "baseline")
@@ -1460,7 +1457,7 @@ try:
     if res_w < 320 or res_h < 240:
         raise ValueError
 except Exception:
-    res_w, res_h = 1280, 720
+    res_w, res_h = 1920, 1080
 
 
 def is_valid_cached_mp4(path):
@@ -1531,7 +1528,7 @@ for ini_name in ("global.ini", "user.ini"):
     with open(os.path.join(obs_root, ini_name), "w", encoding="utf-8") as f:
         cfg.write(f, space_around_delimiters=False)
 
-# 2. OBS Encoding Profile (Hostinger KVM 2 4500 kbps 60fps video; Audio untouched)
+# 2. OBS Encoding Profile (Hostinger KVM 2 1080p60 @ 4500 kbps video; Audio untouched)
 audio_bitrate = "128" if OBS_BRIDGE_THREADS <= 1 else "160"
 
 basic_ini = configparser.ConfigParser()
@@ -1576,7 +1573,7 @@ basic_ini["Audio"] = {
 with open(os.path.join(profile_dir, "basic.ini"), "w", encoding="utf-8") as f:
     basic_ini.write(f, space_around_delimiters=False)
 
-# Hostinger shared AMD EPYC x264 tuning (strict 1.0x CBR VBV, zero lookahead, no thread thrashing)
+# Hostinger shared AMD EPYC x264 tuning (lowest CPU path for 1080p60 @ 4500 kbps CBR)
 host_cores = os.cpu_count() or 2
 if host_cores <= 1:
     effective_x264_threads = 1
@@ -2830,9 +2827,9 @@ export PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR/pulse"
 mkdir -p "$XDG_RUNTIME_DIR" "$PULSE_RUNTIME_PATH"
 chmod 700 "$XDG_RUNTIME_DIR"
 
-# Scale LLVMpipe software OpenGL threads for Hostinger KVM 1 / KVM 2 / KVM 4 / KVM 8
+# Parallelize LLVMpipe software OpenGL across both vCPUs on Hostinger KVM 2 for 1080p60 rendering
 CPU_CORES=$(nproc 2>/dev/null || echo 2)
-if [ "$CPU_CORES" -le 2 ]; then
+if [ "$CPU_CORES" -le 1 ]; then
     export LP_NUM_THREADS=1
 elif [ "$CPU_CORES" -le 4 ]; then
     export LP_NUM_THREADS=2
@@ -3526,13 +3523,6 @@ if p.exists():
     fi
 
     if [ "$NOALBS_ENABLED" == "true" ]; then
-        local HOST_VCPUS
-        HOST_VCPUS=$(nproc 2>/dev/null || echo "2")
-        if [ "$HOST_VCPUS" -le 2 ] && [ "$OBS_BRIDGE_RES" == "1920x1080" ] && [ "$OBS_BRIDGE_FPS" -ge 60 ]; then
-            echo -e "${YELLOW}Notice: Hostinger KVM 2 (${HOST_VCPUS} vCPU) running 1080p60 may drop frames in software rendering.${NC}"
-            echo -e "${YELLOW}If you see render_drop/encode_drop in Option 12 -> 2, select Profile 1 (720p60 @ 4500k) in Option 8 -> 11.${NC}"
-        fi
-
         generate_lightweight_obs_bridge
 
         local OBS_HASH EXISTING_OBS_HASH
