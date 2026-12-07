@@ -87,6 +87,7 @@ OBS_BRIDGE_FPS="60"
 OBS_BRIDGE_PRESET="ultrafast"
 OBS_BRIDGE_X264_PROFILE="baseline"
 OBS_BRIDGE_THREADS="2"
+AUTO_MATCH_SOURCE="true"
 
 CONFIG_FILE="$SCRIPT_DIR/rtmp_config.env"
 PERSIST_USER_DIR="$HOME/.cookie-rtmps"
@@ -106,7 +107,7 @@ CONFIG_VARS=(
     OBS_SCENE_LIVE OBS_SCENE_BRB LOW_BITRATE RESTORE_BITRATE LOW_FPS CLOUD_BRB
     BRB_VIDEO_URL BRB_VIDEO_LOOP CLOUD_BRB_TIMEOUT OBS_BRIDGE_BITRATE
     OBS_BRIDGE_PROFILE OBS_BRIDGE_RES OBS_BRIDGE_FPS OBS_BRIDGE_PRESET
-    OBS_BRIDGE_X264_PROFILE OBS_BRIDGE_THREADS PORT_RTMP
+    OBS_BRIDGE_X264_PROFILE OBS_BRIDGE_THREADS AUTO_MATCH_SOURCE PORT_RTMP
 )
 
 get_sudo() {
@@ -238,7 +239,7 @@ sync_and_preserve_installation() {
         found_config="$CONFIG_FILE"
     fi
 
-    # Normalize defaults / migrate prior profiles to Hostinger KVM 2 1080p60 @ 4500 kbps
+    # Normalize defaults / migrate prior profiles to Hostinger KVM 2 1080p60 @ 4500 kbps + Auto-Match
     [ -z "$OBS_SCENE_LIVE" ] && OBS_SCENE_LIVE="main"
     [ -z "$OBS_SCENE_BRB" ] && OBS_SCENE_BRB="brb"
     [ -z "$LOW_BITRATE" ] && LOW_BITRATE="1000"
@@ -247,6 +248,7 @@ sync_and_preserve_installation() {
     [ -z "$BRB_VIDEO_URL" ] && BRB_VIDEO_URL="https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4"
     [ -z "$BRB_VIDEO_LOOP" ] && BRB_VIDEO_LOOP="true"
     [ -z "$CLOUD_BRB_TIMEOUT" ] && CLOUD_BRB_TIMEOUT="300"
+    [ -z "$AUTO_MATCH_SOURCE" ] && AUTO_MATCH_SOURCE="true"
 
     if [ -z "$OBS_BRIDGE_PROFILE" ] \
        || [ "$OBS_BRIDGE_PROFILE" == "epyc_1core_1080p60" ] \
@@ -960,6 +962,7 @@ select_obs_performance_profile() {
     echo -e "${GREEN}=== OBS VPS Performance Profiles (Hostinger KVM Tuned) ===${NC}"
     echo -e "Detected Host CPU: ${CYAN}${HOST_CPU} (${HOST_CORES} vCPU)${NC}"
     echo -e "Active Profile:    ${YELLOW}$(get_obs_profile_label) [${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps | ${OBS_BRIDGE_PRESET} | ${OBS_BRIDGE_X264_PROFILE} | ${OBS_BRIDGE_THREADS}T | ${OBS_BRIDGE_BITRATE}kbps]${NC}"
+    echo -e "Auto-Match Feed:   ${CYAN}${AUTO_MATCH_SOURCE}${NC} (automatically matches canvas resolution & FPS to desktop feed)"
     echo ""
     echo "  1) Hostinger KVM 2 1080p60 (Default)    - 1920x1080 @ 60fps | ultrafast | baseline | 2T | 4500 kbps"
     echo "  2) Hostinger KVM 2 Smooth 720p60        - 1280x720  @ 60fps | ultrafast | baseline | 2T | 4500 kbps"
@@ -1128,9 +1131,10 @@ configure_noalbs() {
         echo "9) BRB Scene Name (Current: $OBS_SCENE_BRB)"
         echo "10) OBS Output Bitrate (Current: ${OBS_BRIDGE_BITRATE} kbps)"
         echo "11) OBS Performance Profile ($(get_obs_profile_label) | Res: ${OBS_BRIDGE_RES}, FPS: ${OBS_BRIDGE_FPS}, Preset: ${OBS_BRIDGE_PRESET}, ${OBS_BRIDGE_THREADS}T)"
-        echo "12) OBS WebSocket Port (Current: $OBS_WS_PORT)"
-        echo "13) OBS WebSocket Password (Current: ${OBS_WS_PASSWORD:-(Disabled/Local Only)})"
-        echo "14) Back to Main Menu"
+        echo "12) Auto-Match Resolution & FPS to Incoming Desktop Feed (Currently: $AUTO_MATCH_SOURCE)"
+        echo "13) OBS WebSocket Port (Current: $OBS_WS_PORT)"
+        echo "14) OBS WebSocket Password (Current: ${OBS_WS_PASSWORD:-(Disabled/Local Only)})"
+        echo "15) Back to Main Menu"
         echo -e "Select an option: \c"
         read -r noalbs_opt
 
@@ -1236,6 +1240,12 @@ configure_noalbs() {
                 select_obs_performance_profile
                 ;;
             12)
+                [ "$AUTO_MATCH_SOURCE" == "true" ] && AUTO_MATCH_SOURCE="false" || AUTO_MATCH_SOURCE="true"
+                echo -e "${GREEN}Auto-Match Resolution & FPS set to: $AUTO_MATCH_SOURCE${NC}"
+                save_config
+                sleep 1
+                ;;
+            13)
                 echo -e "Enter OBS WebSocket Port (Default: 4455):"
                 read -r input
                 if [[ "$input" =~ ^[0-9]+$ ]]; then
@@ -1243,13 +1253,13 @@ configure_noalbs() {
                     save_config
                 fi
                 ;;
-            13)
+            14)
                 echo -e "Enter OBS WebSocket Password (leave blank to disable auth on local loopback):"
                 read -r input
                 OBS_WS_PASSWORD="$input"
                 save_config
                 ;;
-            14) break ;;
+            15) break ;;
             *) echo -e "${RED}Invalid option${NC}"; sleep 1 ;;
         esac
     done
@@ -1949,6 +1959,7 @@ LOW_FPS = float(os.environ.get("LOW_FPS", "15"))
 BRB_VIDEO_URL = os.environ.get("BRB_VIDEO_URL", "https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4")
 BRB_VIDEO_LOOP = os.environ.get("BRB_VIDEO_LOOP", "true").lower() == "true"
 CLOUD_BRB_TIMEOUT = int(os.environ.get("CLOUD_BRB_TIMEOUT", "300"))
+AUTO_MATCH_SOURCE = os.environ.get("AUTO_MATCH_SOURCE", "true").lower() == "true"
 WS_CONFIG_PATH = "/root/.config/obs-studio/plugin_config/obs-websocket/config.json"
 BRB_CACHE_PATH = "/tmp/brb_media.mp4"
 BRB_SOURCE_NAME = "BRB_Media_Source"
@@ -1976,13 +1987,61 @@ def load_effective_ws_password(configured_password):
         return ""
 
 
+def normalize_feed_video(width, height, raw_fps):
+    """Normalize incoming RTMP width/height/FPS into valid OBS WebSocket SetVideoSettings values."""
+    if width < 320 or height < 240 or raw_fps <= 0:
+        return None
+    w = max(320, min(3840, (int(width) // 2) * 2))
+    h = max(240, min(2160, (int(height) // 2) * 2))
+
+    # Handle exact NTSC fractional rates and nginx-rtmp integer-truncated values (59 -> 59.94, 29 -> 29.97)
+    if (59.8 <= raw_fps <= 59.98) or raw_fps == 59.0:
+        fps_num, fps_den = 60000, 1001
+    elif 59.98 < raw_fps <= 60.5:
+        fps_num, fps_den = 60, 1
+    elif (29.8 <= raw_fps <= 29.98) or raw_fps == 29.0:
+        fps_num, fps_den = 30000, 1001
+    elif 29.98 < raw_fps <= 30.5:
+        fps_num, fps_den = 30, 1
+    elif (23.8 <= raw_fps <= 23.99) or raw_fps == 23.0:
+        fps_num, fps_den = 24000, 1001
+    else:
+        fps_num = max(15, min(60, int(round(raw_fps))))
+        fps_den = 1
+    return (w, h, fps_num, fps_den)
+
+
+def video_settings_match(cur, target):
+    if not cur or not target:
+        return False
+    cw, ch, cn, cd = cur
+    tw, th, tn, td = target
+    if cw != tw or ch != th:
+        return False
+    cur_fps = cn / max(cd, 1)
+    tgt_fps = tn / max(td, 1)
+    return abs(cur_fps - tgt_fps) < 0.05
+
+
+def format_video_tuple(vt):
+    if not vt:
+        return "unknown"
+    w, h, num, den = vt
+    fps_val = num / max(den, 1)
+    if abs(fps_val - round(fps_val)) < 0.01:
+        return f"{w}x{h}@{int(round(fps_val))}fps"
+    return f"{w}x{h}@{fps_val:.2f}fps"
+
+
 def get_ingest_stats():
-    """Poll Nginx-RTMP /stat XML and return dict with publishing, bitrates, bytes_in, fps, dropped, and name."""
+    """Poll Nginx-RTMP /stat XML and return publishing, bitrates, bytes_in, resolution, fps, dropped, and name."""
     default = {
         "publishing": False,
         "bw_in_kbps": 0.0,
         "bw_video_kbps": None,
         "bytes_in": None,
+        "width": 0,
+        "height": 0,
         "declared_fps": 0.0,
         "dropped": 0,
         "name": "",
@@ -2009,6 +2068,8 @@ def get_ingest_stats():
                         bw_vid_el = stream.find("bw_video")
                         bytes_el = stream.find("bytes_in")
                         sname_el = stream.find("name")
+                        w_el = stream.find("./meta/video/width")
+                        h_el = stream.find("./meta/video/height")
                         fps_el = stream.find("./meta/video/frame_rate")
                         dropped_el = pub_client.find("dropped") if pub_client is not None else None
 
@@ -2016,6 +2077,14 @@ def get_ingest_stats():
                         bw_video_kbps = (float(bw_vid_el.text) / 1000.0) if (bw_vid_el is not None and bw_vid_el.text) else None
                         bytes_in = int(bytes_el.text) if (bytes_el is not None and bytes_el.text) else None
                         sname = (sname_el.text or "").strip() if sname_el is not None else ""
+                        try:
+                            width = int(float(w_el.text)) if (w_el is not None and w_el.text) else 0
+                        except ValueError:
+                            width = 0
+                        try:
+                            height = int(float(h_el.text)) if (h_el is not None and h_el.text) else 0
+                        except ValueError:
+                            height = 0
                         try:
                             declared_fps = float(fps_el.text) if (fps_el is not None and fps_el.text) else 0.0
                         except ValueError:
@@ -2030,6 +2099,8 @@ def get_ingest_stats():
                             "bw_in_kbps": bw_bps / 1000.0,
                             "bw_video_kbps": bw_video_kbps,
                             "bytes_in": bytes_in,
+                            "width": width,
+                            "height": height,
                             "declared_fps": declared_fps,
                             "dropped": dropped,
                             "name": sname,
@@ -2102,6 +2173,7 @@ class OBSClient:
         self.brb_mode = None
         self.brb_last_restart_at = 0.0
         self.brb_stall_since = None
+        self.current_video = None
 
     async def close(self):
         if self.ws is not None:
@@ -2129,6 +2201,7 @@ class OBSClient:
         identified = json.loads(identified_raw)
         if identified.get("op") != 2:
             raise RuntimeError(f"OBS WebSocket identify failed: {identified}")
+        await self.refresh_video_settings()
 
     async def call(self, request_type, request_data=None, allow_error=False):
         if self.ws is None:
@@ -2170,6 +2243,114 @@ class OBSClient:
         if not res.get("requestStatus", {}).get("result", False):
             return ""
         return res.get("responseData", {}).get("inputKind", "")
+
+    async def refresh_video_settings(self):
+        res = await self.call("GetVideoSettings", allow_error=True)
+        if not res.get("requestStatus", {}).get("result", False):
+            return self.current_video
+        d = res.get("responseData", {})
+        w = int(d.get("outputWidth") or d.get("baseWidth") or 0)
+        h = int(d.get("outputHeight") or d.get("baseHeight") or 0)
+        num = int(d.get("fpsNumerator") or 60)
+        den = int(d.get("fpsDenominator") or 1)
+        if w > 0 and h > 0:
+            self.current_video = (w, h, num, den)
+        return self.current_video
+
+    async def update_scene_bounds(self, width, height):
+        """Keep both 'main' and 'brb' full-screen scene items fitted to the adjusted canvas dimensions."""
+        targets = [
+            (OBS_SCENE_LIVE, "RTMP_Ingest_Source"),
+            (OBS_SCENE_BRB, BRB_SOURCE_NAME),
+        ]
+        for scene_name, source_name in targets:
+            id_res = await self.call(
+                "GetSceneItemId",
+                {"sceneName": scene_name, "sourceName": source_name},
+                allow_error=True,
+            )
+            if not id_res.get("requestStatus", {}).get("result", False):
+                continue
+            item_id = id_res.get("responseData", {}).get("sceneItemId")
+            if item_id is None:
+                continue
+            await self.call(
+                "SetSceneItemTransform",
+                {
+                    "sceneName": scene_name,
+                    "sceneItemId": item_id,
+                    "sceneItemTransform": {
+                        "positionX": 0.0,
+                        "positionY": 0.0,
+                        "alignment": 5,
+                        "boundsType": "OBS_BOUNDS_SCALE_INNER",
+                        "boundsAlignment": 0,
+                        "boundsWidth": float(width),
+                        "boundsHeight": float(height),
+                    },
+                },
+                allow_error=True,
+            )
+
+    async def sync_video_to_feed(self, target_video, allow_restart_stream=False):
+        """Auto-adjust OBS base/output resolution & FPS to match incoming desktop RTMP feed."""
+        if not AUTO_MATCH_SOURCE or not target_video:
+            return False
+
+        cur = await self.refresh_video_settings()
+        if video_settings_match(cur, target_video):
+            return False
+
+        st_res = await self.call("GetStreamStatus", allow_error=True)
+        st_data = st_res.get("responseData", {})
+        was_streaming = bool(st_data.get("outputActive", False) or st_data.get("outputReconnecting", False))
+
+        if was_streaming and not allow_restart_stream:
+            return False
+
+        if was_streaming:
+            await self.call("StopStream", allow_error=True)
+            for _ in range(32):
+                await asyncio.sleep(0.25)
+                chk = await self.call("GetStreamStatus", allow_error=True)
+                cd = chk.get("responseData", {})
+                if not cd.get("outputActive", False) and not cd.get("outputReconnecting", False):
+                    break
+
+        tw, th, tnum, tden = target_video
+        set_res = await self.call(
+            "SetVideoSettings",
+            {
+                "baseWidth": tw,
+                "baseHeight": th,
+                "outputWidth": tw,
+                "outputHeight": th,
+                "fpsNumerator": tnum,
+                "fpsDenominator": tden,
+            },
+            allow_error=True,
+        )
+
+        applied = bool(set_res.get("requestStatus", {}).get("result", False))
+        if applied:
+            await self.update_scene_bounds(tw, th)
+            await self.refresh_video_settings()
+            print(
+                f"[NOALBS] Auto-adjusted OBS video to match desktop feed: "
+                f"{format_video_tuple(cur)} -> {format_video_tuple(self.current_video)}.",
+                flush=True,
+            )
+        else:
+            print(
+                f"[NOALBS] Could not adjust OBS video to {format_video_tuple(target_video)}: "
+                f"{set_res.get('requestStatus', {})}",
+                flush=True,
+            )
+
+        if was_streaming:
+            await self.ensure_streaming()
+
+        return applied
 
     async def ensure_streaming(self):
         res = await self.call("GetStreamStatus", allow_error=True)
@@ -2430,7 +2611,8 @@ async def run_controller():
             await obs.stop_brb_source()
             await obs.set_scene(OBS_SCENE_LIVE)
             print(
-                f"[NOALBS] Connected to OBS WebSocket (STANDBY on '{OBS_SCENE_LIVE}'). "
+                f"[NOALBS] Connected to OBS WebSocket (STANDBY on '{OBS_SCENE_LIVE}', "
+                f"Canvas={format_video_tuple(obs.current_video)}, AutoMatch={AUTO_MATCH_SOURCE}). "
                 f"BRB='{OBS_SCENE_BRB}', Low=<={LOW_BITRATE:.0f}kbps, Restore>{RESTORE_BITRATE:.0f}kbps, "
                 f"LowFPS<={LOW_FPS:.0f}, Loop={BRB_VIDEO_LOOP}, Timeout={CLOUD_BRB_TIMEOUT}s, "
                 f"RawCacheReady={has_cached_brb_file()}",
@@ -2453,6 +2635,9 @@ async def run_controller():
     cooldown_until = 0.0
     last_cursor = None
     cursor_stall_streak = 0
+    mismatch_streak = 0
+    pending_target_video = None
+    last_video_sync_at = 0.0
 
     while True:
         try:
@@ -2467,32 +2652,78 @@ async def run_controller():
                 if now < cooldown_until:
                     pass
                 elif publishing:
+                    # Wait briefly for RTMP onMetaData (width/height/frame_rate) so OBS matches before going live
+                    if AUTO_MATCH_SOURCE:
+                        for _ in range(8):
+                            if stats["width"] >= 320 and stats["height"] >= 240 and stats["declared_fps"] > 0:
+                                break
+                            await asyncio.sleep(0.25)
+                            stats = get_ingest_stats()
+                            if not stats["publishing"]:
+                                break
+                        if not stats["publishing"]:
+                            continue
+                        active_name = stats["name"] or active_name
+                        target_video = normalize_feed_video(stats["width"], stats["height"], stats["declared_fps"])
+                        if target_video:
+                            await obs.sync_video_to_feed(target_video, allow_restart_stream=False)
+                            last_video_sync_at = time.monotonic()
+
                     print(
-                        f"[NOALBS] RTMP/RTMPS signal received (stream='{active_name}', {kbps:.0f} kbps, {eff_fps:.0f} fps). "
+                        f"[NOALBS] RTMP/RTMPS signal received (stream='{active_name}', "
+                        f"feed={stats['width']}x{stats['height']}@{stats['declared_fps']:.2f}fps, "
+                        f"canvas={format_video_tuple(obs.current_video)}, {kbps:.0f} kbps, {eff_fps:.0f} fps). "
                         f"Projecting on '{OBS_SCENE_LIVE}' and going ONLINE...",
                         flush=True,
                     )
                     await obs.activate_main_scene(active_name, wait_for_frame=True)
                     await obs.ensure_streaming()
                     state = "LIVE"
-                    live_started_at = now
-                    last_live_log_at = now
+                    live_started_at = time.monotonic()
+                    last_live_log_at = live_started_at
                     low_streak = 0
                     restore_streak = 0
                     zombie_streak = 0
                     brb_started_at = None
                     last_cursor = None
                     cursor_stall_streak = 0
+                    mismatch_streak = 0
+                    pending_target_video = None
 
             elif state == "LIVE":
                 in_warmup = (now - (live_started_at or 0.0)) < 5.0
                 low_fps_hit = (LOW_FPS > 0.0) and (eff_fps <= LOW_FPS)
                 video_dead = (bw_video_kbps is not None) and (bw_video_kbps <= 100.0)
 
+                # If source resolution/FPS changed mid-stream (or after reconnect), auto-match once stable for 3s
+                if AUTO_MATCH_SOURCE and (not in_warmup) and publishing and (now - last_video_sync_at >= 15.0):
+                    live_target = normalize_feed_video(stats["width"], stats["height"], stats["declared_fps"])
+                    if live_target and not video_settings_match(obs.current_video, live_target):
+                        if live_target == pending_target_video:
+                            mismatch_streak += 1
+                        else:
+                            pending_target_video = live_target
+                            mismatch_streak = 1
+                        if mismatch_streak >= 3:
+                            changed = await obs.sync_video_to_feed(live_target, allow_restart_stream=True)
+                            last_video_sync_at = time.monotonic()
+                            mismatch_streak = 0
+                            pending_target_video = None
+                            if changed:
+                                live_started_at = last_video_sync_at
+                                last_cursor = None
+                                cursor_stall_streak = 0
+                                await asyncio.sleep(1.0)
+                                continue
+                    else:
+                        mismatch_streak = 0
+                        pending_target_video = None
+
                 if now - last_live_log_at >= 15.0:
                     tel = await obs.get_live_telemetry()
                     print(
-                        f"[NOALBS] LIVE stats | ingest={kbps:.0f}kbps {eff_fps:.0f}fps | "
+                        f"[NOALBS] LIVE stats | ingest={stats['width']}x{stats['height']}@{stats['declared_fps']:.0f}fps "
+                        f"{kbps:.0f}kbps | canvas={format_video_tuple(obs.current_video)} | "
                         f"OBS={tel['fps']:.1f}fps frame_ms={tel['frame_ms']:.1f}ms cpu={tel['cpu']:.1f}% "
                         f"render_drop={tel['render_drop']} encode_drop={tel['encode_drop']} net_drop={tel['net_drop']}",
                         flush=True,
@@ -2547,6 +2778,8 @@ async def run_controller():
                     zombie_streak = 0
                     last_cursor = None
                     cursor_stall_streak = 0
+                    mismatch_streak = 0
+                    pending_target_video = None
 
             elif state == "BRB":
                 elapsed = now - (brb_started_at or now)
@@ -2580,6 +2813,8 @@ async def run_controller():
                         restore_streak = 0
                         zombie_streak = 0
                         brb_started_at = None
+                        mismatch_streak = 0
+                        pending_target_video = None
                 else:
                     restore_streak = 0
                     if elapsed >= CLOUD_BRB_TIMEOUT:
@@ -2600,6 +2835,8 @@ async def run_controller():
                         restore_streak = 0
                         zombie_streak = 0
                         brb_started_at = None
+                        mismatch_streak = 0
+                        pending_target_video = None
                         cooldown_until = now + 3.0
                     else:
                         await obs.ensure_streaming()
@@ -2723,6 +2960,12 @@ async def main():
         ver_data, _ = await call("GetVersion")
         obs_ver = ver_data.get("obsVersion", "unknown")
         print(f"OK:OBS_VERSION:{obs_ver}")
+
+        vid_data, _ = await call("GetVideoSettings")
+        vw = vid_data.get("outputWidth", 0)
+        vh = vid_data.get("outputHeight", 0)
+        vfps = float(vid_data.get("fpsNumerator", 60)) / max(float(vid_data.get("fpsDenominator", 1)), 1.0)
+        print(f"OK:VIDEO_SETTINGS:{vw}x{vh}@{vfps:.2f}fps")
 
         scenes_data, _ = await call("GetSceneList")
         scene_names = [s["sceneName"] for s in scenes_data.get("scenes", [])]
@@ -3120,6 +3363,12 @@ s.close()
             local OBS_LOG_TAIL
             OBS_LOG_TAIL=$(docker exec cookie-rtmps-obs tail -n 8 /tmp/obs.log 2>/dev/null | tr '\n' ' ')
             record_fail "OBS WebSocket v5 connection failed: ${OBS_TEST_OUTPUT} | obs.log: ${OBS_LOG_TAIL}"
+        fi
+
+        if echo "$OBS_TEST_OUTPUT" | grep -q "OK:VIDEO_SETTINGS:"; then
+            local VID_STR
+            VID_STR=$(echo "$OBS_TEST_OUTPUT" | grep "OK:VIDEO_SETTINGS:" | sed 's/OK:VIDEO_SETTINGS://')
+            record_pass "OBS active video canvas verified (${VID_STR} | Auto-Match Source: ${AUTO_MATCH_SOURCE})."
         fi
 
         if echo "$OBS_TEST_OUTPUT" | grep -q "OK:STANDBY_VERIFIED:"; then
@@ -3541,7 +3790,7 @@ if p.exists():
             fi
         fi
 
-        echo -e "${GREEN}Starting Full Headless OBS container ('${OBS_SCENE_LIVE}' & '${OBS_SCENE_BRB}', $(get_obs_profile_label) ${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps ${OBS_BRIDGE_PRESET}/${OBS_BRIDGE_X264_PROFILE} ${OBS_BRIDGE_THREADS}T ${OBS_BRIDGE_BITRATE}kbps)...${NC}"
+        echo -e "${GREEN}Starting Full Headless OBS container ('${OBS_SCENE_LIVE}' & '${OBS_SCENE_BRB}', $(get_obs_profile_label) ${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps ${OBS_BRIDGE_PRESET}/${OBS_BRIDGE_X264_PROFILE} ${OBS_BRIDGE_THREADS}T ${OBS_BRIDGE_BITRATE}kbps | Auto-Match=${AUTO_MATCH_SOURCE})...${NC}"
         local OBS_NET_ARGS=()
         local RELAY_HOST_TARGET="127.0.0.1"
         if [ "$(uname -s)" == "Linux" ]; then
@@ -3581,6 +3830,7 @@ if p.exists():
             -e "OBS_BRIDGE_PRESET=$OBS_BRIDGE_PRESET" \
             -e "OBS_BRIDGE_X264_PROFILE=$OBS_BRIDGE_X264_PROFILE" \
             -e "OBS_BRIDGE_THREADS=$OBS_BRIDGE_THREADS" \
+            -e "AUTO_MATCH_SOURCE=$AUTO_MATCH_SOURCE" \
             -v "$(pwd)/data:/app/data" \
             cookie-rtmps-obs
 
@@ -3607,7 +3857,7 @@ if p.exists():
     echo -e "Vertical stream:  rtmp://${DISPLAY_HOST}:${PORT_RTMP}/vertical"
     if [ "$NOALBS_ENABLED" == "true" ]; then
         echo -e "${CYAN}Disconnection Protection: ACTIVE (Full OBS Standby Mode)${NC}"
-        echo -e "  - Profile:    $(get_obs_profile_label) (${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps, ${OBS_BRIDGE_PRESET}/${OBS_BRIDGE_X264_PROFILE}, ${OBS_BRIDGE_THREADS}T, ${OBS_BRIDGE_BITRATE}kbps)"
+        echo -e "  - Profile:    $(get_obs_profile_label) (${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps, ${OBS_BRIDGE_PRESET}/${OBS_BRIDGE_X264_PROFILE}, ${OBS_BRIDGE_THREADS}T, ${OBS_BRIDGE_BITRATE}kbps | Auto-Match=${AUTO_MATCH_SOURCE})"
         echo -e "  - Main Scene: '${OBS_SCENE_LIVE}' (RTMP/RTMPS Ingest)"
         echo -e "  - BRB Scene:  '${OBS_SCENE_BRB}' (MP4 URL: ${BRB_VIDEO_URL}, Loop=${BRB_VIDEO_LOOP})"
         echo -e "  - Trigger:    Disconnect OR <= ${LOW_BITRATE} kbps OR <= ${LOW_FPS} fps -> '${OBS_SCENE_BRB}' | > ${RESTORE_BITRATE} kbps & > ${LOW_FPS} fps -> '${OBS_SCENE_LIVE}'"
@@ -3655,7 +3905,7 @@ view_logs() {
                 fflush()
                 next
             }
-            /NOALBS|Cloud BRB|Connection\/speed restored|signal received|BRB scene active|STANDBY|LIVE stats/ {
+            /NOALBS|Cloud BRB|Connection\/speed restored|signal received|BRB scene active|STANDBY|LIVE stats|Auto-adjusted/ {
                 print "\033[0;36m" $0 "\033[0m"
                 fflush()
                 next
@@ -3782,7 +4032,7 @@ while true; do
     echo -e "  RTMP Ingest:     rtmp://${DISPLAY_HOST}:${PORT_RTMP}/${APP_NAME}"
     echo -e "  Vertical Ingest: rtmp://${DISPLAY_HOST}:${PORT_RTMP}/vertical"
     if [ "$NOALBS_ENABLED" == "true" ]; then
-        echo -e "  OBS Protection:  ${GREEN}ENABLED${NC} ['${OBS_SCENE_LIVE}' <-> '${OBS_SCENE_BRB}' | <=${LOW_BITRATE}kbps / <=${LOW_FPS}fps | ${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps (${OBS_BRIDGE_THREADS}T, ${OBS_BRIDGE_BITRATE}k) | Timeout:${CLOUD_BRB_TIMEOUT}s]"
+        echo -e "  OBS Protection:  ${GREEN}ENABLED${NC} ['${OBS_SCENE_LIVE}' <-> '${OBS_SCENE_BRB}' | <=${LOW_BITRATE}kbps / <=${LOW_FPS}fps | ${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps (${OBS_BRIDGE_THREADS}T, ${OBS_BRIDGE_BITRATE}k, AutoMatch:${AUTO_MATCH_SOURCE}) | Timeout:${CLOUD_BRB_TIMEOUT}s]"
     else
         echo -e "  OBS Protection:  ${RED}DISABLED${NC} (Pure RTMP/RTMPS Mode — No OBS/NOALBS Installed)"
     fi
