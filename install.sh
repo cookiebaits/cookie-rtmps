@@ -59,7 +59,7 @@ OBS_KEY=""
 APP_NAME="live"
 ACCEPTED_IP=""
 SERVER_DOMAIN=""
-CHUNK_SIZE="8192"
+CHUNK_SIZE="4096"
 
 # Host Port Settings
 PORT_RTMP="1935"
@@ -73,14 +73,16 @@ OBS_WS_PORT="4455"
 OBS_WS_PASSWORD=""
 OBS_SCENE_LIVE="main"
 OBS_SCENE_BRB="brb"
-LOW_BITRATE="1000"
-RESTORE_BITRATE="1000"
+LOW_BITRATE="350"
+RESTORE_BITRATE="500"
 LOW_FPS="15"
+VBR_INGEST_MODE="true"
 CLOUD_BRB="false"
 BRB_VIDEO_URL="https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4"
 BRB_VIDEO_LOOP="true"
 CLOUD_BRB_TIMEOUT="300"
 OBS_BRIDGE_BITRATE="4500"
+OBS_BRIDGE_RATE_CONTROL="CBR"
 OBS_BRIDGE_PROFILE="hostinger_kvm2_1080p30"
 OBS_BRIDGE_RES="1920x1080"
 OBS_BRIDGE_FPS="30"
@@ -104,10 +106,11 @@ CONFIG_VARS=(
     V_INSTAGRAM_URL V_INSTAGRAM_KEY V_X_URL V_X_KEY V_TROVO_URL V_TROVO_KEY
     V_RTMP1_URL V_RTMP1_KEY OBS_KEY APP_NAME ACCEPTED_IP SERVER_DOMAIN CHUNK_SIZE
     NOALBS_ENABLED FALLBACK_MODE OBS_WS_HOST OBS_WS_PORT OBS_WS_PASSWORD
-    OBS_SCENE_LIVE OBS_SCENE_BRB LOW_BITRATE RESTORE_BITRATE LOW_FPS CLOUD_BRB
-    BRB_VIDEO_URL BRB_VIDEO_LOOP CLOUD_BRB_TIMEOUT OBS_BRIDGE_BITRATE
-    OBS_BRIDGE_PROFILE OBS_BRIDGE_RES OBS_BRIDGE_FPS OBS_BRIDGE_PRESET
-    OBS_BRIDGE_X264_PROFILE OBS_BRIDGE_THREADS AUTO_MATCH_SOURCE PORT_RTMP
+    OBS_SCENE_LIVE OBS_SCENE_BRB LOW_BITRATE RESTORE_BITRATE LOW_FPS VBR_INGEST_MODE
+    CLOUD_BRB BRB_VIDEO_URL BRB_VIDEO_LOOP CLOUD_BRB_TIMEOUT OBS_BRIDGE_BITRATE
+    OBS_BRIDGE_RATE_CONTROL OBS_BRIDGE_PROFILE OBS_BRIDGE_RES OBS_BRIDGE_FPS
+    OBS_BRIDGE_PRESET OBS_BRIDGE_X264_PROFILE OBS_BRIDGE_THREADS AUTO_MATCH_SOURCE
+    PORT_RTMP
 )
 
 get_sudo() {
@@ -245,9 +248,12 @@ sync_and_preserve_installation() {
     # Normalize defaults / migrate prior 60fps default profiles to locked 1920x1080 @ 30fps (Auto-Match off)
     [ -z "$OBS_SCENE_LIVE" ] && OBS_SCENE_LIVE="main"
     [ -z "$OBS_SCENE_BRB" ] && OBS_SCENE_BRB="brb"
-    [ -z "$LOW_BITRATE" ] && LOW_BITRATE="1000"
-    [ -z "$RESTORE_BITRATE" ] && RESTORE_BITRATE="$LOW_BITRATE"
+    [ -z "$LOW_BITRATE" ] && LOW_BITRATE="350"
+    [ -z "$RESTORE_BITRATE" ] && RESTORE_BITRATE="500"
     [ -z "$LOW_FPS" ] && LOW_FPS="15"
+    [ -z "$VBR_INGEST_MODE" ] && VBR_INGEST_MODE="true"
+    [ -z "$OBS_BRIDGE_RATE_CONTROL" ] && OBS_BRIDGE_RATE_CONTROL="CBR"
+    [ -z "$CHUNK_SIZE" ] && CHUNK_SIZE="4096"
     [ -z "$BRB_VIDEO_URL" ] && BRB_VIDEO_URL="https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4"
     [ -z "$BRB_VIDEO_LOOP" ] && BRB_VIDEO_LOOP="true"
     [ -z "$CLOUD_BRB_TIMEOUT" ] && CLOUD_BRB_TIMEOUT="300"
@@ -725,10 +731,10 @@ configure_vertical_keys() {
 
 configure_obs() {
     clear 2>/dev/null || true
-    echo -e "${GREEN}=== OBS Configuration ===${NC}"
+    echo -e "${GREEN}=== OBS / IRL Pro Configuration ===${NC}"
     local DISPLAY_HOST=${SERVER_DOMAIN:-$(get_server_ip)}
 
-    echo -e "To stream to this server from OBS or another encoder:"
+    echo -e "To stream to this server from OBS (Desktop) or IRL Pro (Mobile):"
     echo -e "  ${YELLOW}Horizontal URL:${NC} rtmp://${DISPLAY_HOST}:${PORT_RTMP}/${APP_NAME}"
     echo -e "  ${YELLOW}Vertical URL:${NC}   rtmp://${DISPLAY_HOST}:${PORT_RTMP}/vertical"
     echo ""
@@ -966,8 +972,8 @@ select_obs_performance_profile() {
     clear 2>/dev/null || true
     echo -e "${GREEN}=== OBS VPS Performance Profiles (Hostinger KVM Tuned) ===${NC}"
     echo -e "Detected Host CPU: ${CYAN}${HOST_CPU} (${HOST_CORES} vCPU)${NC}"
-    echo -e "Active Profile:    ${YELLOW}$(get_obs_profile_label) [${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps | ${OBS_BRIDGE_PRESET} | ${OBS_BRIDGE_X264_PROFILE} | ${OBS_BRIDGE_THREADS}T | ${OBS_BRIDGE_BITRATE}kbps]${NC}"
-    echo -e "Auto-Match Feed:   ${CYAN}${AUTO_MATCH_SOURCE}${NC} (keep 'false' to lock server output at 1920x1080 @ 30fps)"
+    echo -e "Active Profile:    ${YELLOW}$(get_obs_profile_label) [${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps | ${OBS_BRIDGE_PRESET} | ${OBS_BRIDGE_X264_PROFILE} | ${OBS_BRIDGE_THREADS}T | ${OBS_BRIDGE_BITRATE}kbps ${OBS_BRIDGE_RATE_CONTROL}]${NC}"
+    echo -e "Auto-Match Feed:   ${CYAN}${AUTO_MATCH_SOURCE}${NC} (keep 'false' to lock server output at 1920x1080 @ 30fps for seamless Desktop <-> IRL Pro swaps)"
     echo ""
     echo "  1) Hostinger KVM 2 Smooth 1080p30 (Default) - 1920x1080 @ 30fps | ultrafast | baseline | 2T | 4500 kbps"
     echo "  2) Hostinger KVM 2 Smooth 720p60            - 1280x720  @ 60fps | ultrafast | baseline | 2T | 4500 kbps"
@@ -1138,7 +1144,7 @@ configure_noalbs() {
         echo -e "${GREEN}=== Disconnection Protection & Full Headless OBS (NOALBS) ===${NC}"
         if [ "$NOALBS_ENABLED" == "true" ]; then
             echo -e "Status: ${GREEN}ENABLED (Full OBS Studio + NOALBS Protection Active)${NC}"
-            echo -e "${CYAN}Flow: Standby ('${OBS_SCENE_LIVE}') -> Ingest RTMP/RTMPS -> Live ('${OBS_SCENE_LIVE}') <-> Drop/Disconnect ('${OBS_SCENE_BRB}') -> Timeout -> Offline Standby${NC}"
+            echo -e "${CYAN}Flow: Standby ('${OBS_SCENE_LIVE}') -> Ingest RTMP/RTMPS (VBR/CBR) -> Live ('${OBS_SCENE_LIVE}') <-> Drop/Swap ('${OBS_SCENE_BRB}') -> Timeout -> Offline Standby${NC}"
         else
             echo -e "Status: ${RED}DISABLED (Pure RTMP/RTMPS Mode — OBS & NOALBS Will NOT Be Installed)${NC}"
         fi
@@ -1150,14 +1156,15 @@ configure_noalbs() {
         echo "5) Low Bitrate Threshold -> Switch to '${OBS_SCENE_BRB}' (Current: <= $LOW_BITRATE kbps)"
         echo "6) Restore Bitrate Threshold -> Switch to '${OBS_SCENE_LIVE}' (Current: > $RESTORE_BITRATE kbps)"
         echo "7) Low Frame Rate Threshold -> Switch to '${OBS_SCENE_BRB}' (Current: <= ${LOW_FPS} fps [0 = off])"
-        echo "8) Main/Live Scene Name (Current: $OBS_SCENE_LIVE)"
-        echo "9) BRB Scene Name (Current: $OBS_SCENE_BRB)"
-        echo "10) OBS Output Bitrate (Current: ${OBS_BRIDGE_BITRATE} kbps)"
-        echo "11) OBS Performance Profile ($(get_obs_profile_label) | Res: ${OBS_BRIDGE_RES}, FPS: ${OBS_BRIDGE_FPS}, Preset: ${OBS_BRIDGE_PRESET}, ${OBS_BRIDGE_THREADS}T)"
-        echo "12) Auto-Match Resolution & FPS to Incoming Desktop Feed (Currently: $AUTO_MATCH_SOURCE)"
-        echo "13) OBS WebSocket Port (Current: $OBS_WS_PORT)"
-        echo "14) OBS WebSocket Password (Current: ${OBS_WS_PASSWORD:-(Disabled/Local Only)})"
-        echo "15) Back to Main Menu"
+        echo "8) VBR-Safe Ingest Mode for Desktop VBR & IRL Pro ABR (Currently: $VBR_INGEST_MODE)"
+        echo "9) Main/Live Scene Name (Current: $OBS_SCENE_LIVE)"
+        echo "10) BRB Scene Name (Current: $OBS_SCENE_BRB)"
+        echo "11) Server OBS Output Bitrate & Rate Control (Current: ${OBS_BRIDGE_BITRATE} kbps ${OBS_BRIDGE_RATE_CONTROL})"
+        echo "12) OBS Performance Profile ($(get_obs_profile_label) | Res: ${OBS_BRIDGE_RES}, FPS: ${OBS_BRIDGE_FPS}, Preset: ${OBS_BRIDGE_PRESET}, ${OBS_BRIDGE_THREADS}T)"
+        echo "13) Auto-Match Resolution & FPS to Incoming Feed (Currently: $AUTO_MATCH_SOURCE)"
+        echo "14) OBS WebSocket Port (Current: $OBS_WS_PORT)"
+        echo "15) OBS WebSocket Password (Current: ${OBS_WS_PASSWORD:-(Disabled/Local Only)})"
+        echo "16) Back to Main Menu"
         echo -e "Select an option: \c"
         read -r noalbs_opt
 
@@ -1213,7 +1220,7 @@ configure_noalbs() {
                 fi
                 ;;
             5)
-                echo -e "Enter Low Bitrate Threshold in kbps (switches to '${OBS_SCENE_BRB}' at or below this, default 1000):"
+                echo -e "Enter Low Bitrate Threshold in kbps (switches to '${OBS_SCENE_BRB}' at or below this, VBR default 350):"
                 read -r input
                 if [[ "$input" =~ ^[0-9]+$ ]]; then
                     LOW_BITRATE="$input"
@@ -1224,7 +1231,7 @@ configure_noalbs() {
                 fi
                 ;;
             6)
-                echo -e "Enter Restore Bitrate Threshold in kbps (switches back to '${OBS_SCENE_LIVE}' above this, default 1000):"
+                echo -e "Enter Restore Bitrate Threshold in kbps (switches back to '${OBS_SCENE_LIVE}' above this, VBR default 500):"
                 read -r input
                 if [[ "$input" =~ ^[0-9]+$ ]]; then
                     RESTORE_BITRATE="$input"
@@ -1242,33 +1249,50 @@ configure_noalbs() {
                 fi
                 ;;
             8)
+                [ "$VBR_INGEST_MODE" == "true" ] && VBR_INGEST_MODE="false" || VBR_INGEST_MODE="true"
+                echo -e "${GREEN}VBR-Safe Ingest Mode set to: $VBR_INGEST_MODE${NC}"
+                echo -e "${CYAN}(When true, low-motion VBR scenes from Desktop OBS / IRL Pro will not falsely trigger BRB while frames are healthy.)${NC}"
+                save_config
+                sleep 1
+                ;;
+            9)
                 echo -e "Enter Main/Live Scene Name (Default: main):"
                 read -r input
                 [ -n "$input" ] && { OBS_SCENE_LIVE="$input"; save_config; }
                 ;;
-            9)
+            10)
                 echo -e "Enter BRB Scene Name (Default: brb):"
                 read -r input
                 [ -n "$input" ] && { OBS_SCENE_BRB="$input"; save_config; }
                 ;;
-            10)
-                echo -e "Enter OBS Output Video Bitrate in kbps (Default: 4500):"
+            11)
+                echo -e "Enter Server OBS Output Video Bitrate in kbps (Default: 4500, Current: ${OBS_BRIDGE_BITRATE}):"
                 read -r input
                 if [[ "$input" =~ ^[0-9]+$ ]] && [ "$input" -ge 500 ]; then
                     OBS_BRIDGE_BITRATE="$input"
-                    save_config
                 fi
-                ;;
-            11)
-                select_obs_performance_profile
+                echo -e "Select Server OBS Output Rate Control (Current: ${OBS_BRIDGE_RATE_CONTROL}):"
+                echo "  1) CBR (Recommended — steady output to Twitch/YouTube/Kick while ingest stays VBR)"
+                echo "  2) VBR (Variable server output bitrate, max 125% of target)"
+                echo -e "Option (Enter to keep current): \c"
+                read -r rc_opt
+                case $rc_opt in
+                    1) OBS_BRIDGE_RATE_CONTROL="CBR" ;;
+                    2) OBS_BRIDGE_RATE_CONTROL="VBR" ;;
+                esac
+                save_config
+                sleep 1
                 ;;
             12)
+                select_obs_performance_profile
+                ;;
+            13)
                 [ "$AUTO_MATCH_SOURCE" == "true" ] && AUTO_MATCH_SOURCE="false" || AUTO_MATCH_SOURCE="true"
                 echo -e "${GREEN}Auto-Match Resolution & FPS set to: $AUTO_MATCH_SOURCE${NC}"
                 save_config
                 sleep 1
                 ;;
-            13)
+            14)
                 echo -e "Enter OBS WebSocket Port (Default: 4455):"
                 read -r input
                 if [[ "$input" =~ ^[0-9]+$ ]]; then
@@ -1276,13 +1300,13 @@ configure_noalbs() {
                     save_config
                 fi
                 ;;
-            14)
+            15)
                 echo -e "Enter OBS WebSocket Password (leave blank to disable auth on local loopback):"
                 read -r input
                 OBS_WS_PASSWORD="$input"
                 save_config
                 ;;
-            15) break ;;
+            16) break ;;
             *) echo -e "${RED}Invalid option${NC}"; sleep 1 ;;
         esac
     done
@@ -1474,16 +1498,20 @@ OBS_SCENE_BRB = os.environ.get("OBS_SCENE_BRB", "brb")
 BRB_VIDEO_URL = os.environ.get("BRB_VIDEO_URL", "https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4")
 BRB_VIDEO_LOOP = os.environ.get("BRB_VIDEO_LOOP", "true")
 OBS_BRIDGE_BITRATE = int(os.environ.get("OBS_BRIDGE_BITRATE", "4500"))
+OBS_BRIDGE_RATE_CONTROL = os.environ.get("OBS_BRIDGE_RATE_CONTROL", "CBR").upper()
 OBS_BRIDGE_RES = os.environ.get("OBS_BRIDGE_RES", "1920x1080")
 OBS_BRIDGE_FPS = int(os.environ.get("OBS_BRIDGE_FPS", "30"))
 OBS_BRIDGE_PRESET = os.environ.get("OBS_BRIDGE_PRESET", "ultrafast")
 OBS_BRIDGE_X264_PROFILE = os.environ.get("OBS_BRIDGE_X264_PROFILE", "baseline")
 OBS_BRIDGE_THREADS = max(1, int(os.environ.get("OBS_BRIDGE_THREADS", "2")))
 INTERNAL_RTMP_PORT = os.environ.get("INTERNAL_RTMP_PORT", "19359")
-CHUNK_SIZE = os.environ.get("CHUNK_SIZE", "8192")
+CHUNK_SIZE = os.environ.get("CHUNK_SIZE", "4096")
 ACCEPTED_IP = os.environ.get("ACCEPTED_IP", "").strip()
 RELAY_HOST = os.environ.get("RELAY_HOST", "127.0.0.1")
 BRB_CACHE_PATH = "/tmp/brb_media.mp4"
+
+if OBS_BRIDGE_RATE_CONTROL not in ("CBR", "VBR"):
+    OBS_BRIDGE_RATE_CONTROL = "CBR"
 
 try:
     res_w, res_h = [int(x) for x in OBS_BRIDGE_RES.lower().split("x", 1)]
@@ -1606,7 +1634,7 @@ basic_ini["Audio"] = {
 with open(os.path.join(profile_dir, "basic.ini"), "w", encoding="utf-8") as f:
     basic_ini.write(f, space_around_delimiters=False)
 
-# Hostinger shared AMD EPYC x264 tuning (lowest CPU path for smooth 1080p30 @ 4500 kbps CBR)
+# Hostinger shared AMD EPYC x264 tuning (lowest CPU path for smooth 1080p30 output)
 host_cores = os.cpu_count() or 2
 if host_cores <= 1:
     effective_x264_threads = 1
@@ -1638,11 +1666,11 @@ if OBS_BRIDGE_X264_PROFILE == "baseline":
 
 stream_encoder_json = {
     "bitrate": OBS_BRIDGE_BITRATE,
-    "buffer_size": OBS_BRIDGE_BITRATE,
+    "buffer_size": int(OBS_BRIDGE_BITRATE * 1.25) if OBS_BRIDGE_RATE_CONTROL == "VBR" else OBS_BRIDGE_BITRATE,
     "keyint_sec": 2,
     "preset": OBS_BRIDGE_PRESET,
     "profile": OBS_BRIDGE_X264_PROFILE,
-    "rate_control": "CBR",
+    "rate_control": OBS_BRIDGE_RATE_CONTROL,
     "tune": "",
     "use_bufsize": True,
     "x264opts": " ".join(x264_opts),
@@ -1663,7 +1691,7 @@ service_json = {
 with open(os.path.join(profile_dir, "service.json"), "w", encoding="utf-8") as f:
     json.dump(service_json, f, indent=2)
 
-# 4. OBS Scene Collection: 'main' (Universal RTMP feed) + 'brb' (Native FFmpeg Media Source, zero Chromium)
+# 4. OBS Scene Collection: 'main' (Universal VBR/CBR RTMP feed) + 'brb' (Native FFmpeg Media Source, zero Chromium)
 ingest_url = f"rtmp://127.0.0.1:{PORT_RTMP}/{APP_NAME}"
 if OBS_KEY:
     ingest_url = f"{ingest_url}/{OBS_KEY}"
@@ -1792,8 +1820,8 @@ scene_collection = {
                 "is_local_file": False,
                 "input": ingest_url,
                 "input_format": "",
-                "ffmpeg_options": "rtmp_live=live rtmp_buffer=1000 fflags=genpts+discardcorrupt",
-                "buffering_mb": 2,
+                "ffmpeg_options": "rtmp_live=live rtmp_buffer=1500 fflags=genpts+discardcorrupt",
+                "buffering_mb": 3,
                 "speed_percent": 100,
                 "reconnect_delay_sec": 1,
                 "restart_on_activate": True,
@@ -1855,7 +1883,7 @@ scene_collection = {
 with open(os.path.join(scenes_dir, "CookieRTMPS.json"), "w", encoding="utf-8") as f:
     json.dump(scene_collection, f, indent=2)
 
-# 5. Local Nginx-RTMP Ingest Receiver (pure passthrough for NVENC H.264, x264, QSV, AMF, mobile encoders)
+# 5. Local Nginx-RTMP Ingest Receiver (VBR/CBR & Mobile IRL Pro VFR friendly)
 allow_rules = "            allow publish 127.0.0.1;\n"
 ip_entries = []
 for raw_ip in ACCEPTED_IP.replace(",", " ").split():
@@ -1890,7 +1918,7 @@ rtmp {{
     server {{
         listen {PORT_RTMP};
         chunk_size {CHUNK_SIZE};
-        buflen 1s;
+        buflen 1500ms;
         timeout 15s;
         ping 5s;
         ping_timeout 5s;
@@ -1899,7 +1927,7 @@ rtmp {{
             live on;
             record off;
             meta copy;
-            interleave off;
+            interleave on;
             wait_key on;
             wait_video on;
             drop_idle_publisher 10s;
@@ -1911,7 +1939,7 @@ rtmp {{
             live on;
             record off;
             meta copy;
-            interleave off;
+            interleave on;
             drop_idle_publisher 10s;
 {allow_rules}{on_publish_directive}            push rtmp://{RELAY_HOST}:{INTERNAL_RTMP_PORT}/vertical;
         }}
@@ -1977,9 +2005,10 @@ OBS_WS_PORT = int(os.environ.get("OBS_WS_PORT", "4455"))
 OBS_WS_PASSWORD = os.environ.get("OBS_WS_PASSWORD", "")
 OBS_SCENE_LIVE = os.environ.get("OBS_SCENE_LIVE", "main")
 OBS_SCENE_BRB = os.environ.get("OBS_SCENE_BRB", "brb")
-LOW_BITRATE = float(os.environ.get("LOW_BITRATE", "1000"))
-RESTORE_BITRATE = float(os.environ.get("RESTORE_BITRATE", str(LOW_BITRATE)))
+LOW_BITRATE = float(os.environ.get("LOW_BITRATE", "350"))
+RESTORE_BITRATE = float(os.environ.get("RESTORE_BITRATE", "500"))
 LOW_FPS = float(os.environ.get("LOW_FPS", "15"))
+VBR_INGEST_MODE = os.environ.get("VBR_INGEST_MODE", "true").lower() == "true"
 BRB_VIDEO_URL = os.environ.get("BRB_VIDEO_URL", "https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4")
 BRB_VIDEO_LOOP = os.environ.get("BRB_VIDEO_LOOP", "true").lower() == "true"
 CLOUD_BRB_TIMEOUT = int(os.environ.get("CLOUD_BRB_TIMEOUT", "300"))
@@ -2143,12 +2172,12 @@ def drop_ingest_publisher():
 
 
 class IngestHealthTracker:
-    """Fast bitrate and effective FPS estimator using 1-second byte and drop deltas."""
+    """VBR-aware bitrate (4s rolling window) and effective FPS estimator."""
     def __init__(self):
         self.prev_bytes = None
         self.prev_dropped = None
         self.prev_ts = None
-        self.kbps_samples = collections.deque(maxlen=2)
+        self.kbps_samples = collections.deque(maxlen=4)
 
     def reset(self):
         self.prev_bytes = None
@@ -2160,7 +2189,7 @@ class IngestHealthTracker:
         now = time.monotonic()
         if not stats["publishing"]:
             self.reset()
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
 
         bytes_in = stats["bytes_in"]
         bw_in_kbps = stats["bw_in_kbps"]
@@ -2171,7 +2200,7 @@ class IngestHealthTracker:
             self.prev_bytes = bytes_in
             self.prev_dropped = dropped
             self.prev_ts = now
-            return bw_in_kbps, declared_fps
+            return bw_in_kbps, bw_in_kbps, declared_fps
 
         dt = max(now - self.prev_ts, 0.1)
         instant_kbps = ((bytes_in - self.prev_bytes) * 8.0) / (dt * 1000.0) if self.prev_bytes is not None else bw_in_kbps
@@ -2186,7 +2215,7 @@ class IngestHealthTracker:
         avg_kbps = sum(self.kbps_samples) / len(self.kbps_samples)
         if avg_kbps < 20.0:
             effective_fps = 0.0
-        return avg_kbps, effective_fps
+        return avg_kbps, instant_kbps, effective_fps
 
 
 class OBSClient:
@@ -2317,7 +2346,7 @@ class OBSClient:
             )
 
     async def sync_video_to_feed(self, target_video, allow_restart_stream=False):
-        """Auto-adjust OBS base/output resolution & FPS to match incoming desktop RTMP feed (only when enabled)."""
+        """Auto-adjust OBS base/output resolution & FPS to match incoming RTMP feed (only when enabled)."""
         if not AUTO_MATCH_SOURCE or not target_video:
             return False
 
@@ -2360,7 +2389,7 @@ class OBSClient:
             await self.update_scene_bounds(tw, th)
             await self.refresh_video_settings()
             print(
-                f"[NOALBS] Auto-adjusted OBS video to match desktop feed: "
+                f"[NOALBS] Auto-adjusted OBS video to match feed: "
                 f"{format_video_tuple(cur)} -> {format_video_tuple(self.current_video)}.",
                 flush=True,
             )
@@ -2437,8 +2466,8 @@ class OBSClient:
                     "is_local_file": False,
                     "input": target_url,
                     "input_format": "",
-                    "ffmpeg_options": "rtmp_live=live rtmp_buffer=1000 fflags=genpts+discardcorrupt",
-                    "buffering_mb": 2,
+                    "ffmpeg_options": "rtmp_live=live rtmp_buffer=1500 fflags=genpts+discardcorrupt",
+                    "buffering_mb": 3,
                     "speed_percent": 100,
                     "reconnect_delay_sec": 1,
                     "restart_on_activate": True,
@@ -2453,7 +2482,7 @@ class OBSClient:
         )
 
     async def activate_main_scene(self, active_stream_name, wait_for_frame=False):
-        """Prepare RTMP ingest cleanly before activating main scene to avoid double-restart flashes."""
+        """Prepare RTMP ingest cleanly before activating main scene (handles Desktop <-> IRL Pro swaps)."""
         await self.prepare_rtmp_source(active_stream_name)
         current_scene = await self.get_scene()
         if current_scene != OBS_SCENE_LIVE:
@@ -2472,7 +2501,7 @@ class OBSClient:
 
         if wait_for_frame:
             restarted = False
-            for idx in range(6):
+            for idx in range(8):
                 await asyncio.sleep(0.25)
                 _, mstate = await self.get_rtmp_cursor()
                 if mstate in ("OBS_MEDIA_STATE_PLAYING", "OBS_MEDIA_STATE_BUFFERING"):
@@ -2636,10 +2665,10 @@ async def run_controller():
             await obs.set_scene(OBS_SCENE_LIVE)
             print(
                 f"[NOALBS] Connected to OBS WebSocket (STANDBY on '{OBS_SCENE_LIVE}', "
-                f"Canvas={format_video_tuple(obs.current_video)}, AutoMatch={AUTO_MATCH_SOURCE}). "
-                f"BRB='{OBS_SCENE_BRB}', Low=<={LOW_BITRATE:.0f}kbps, Restore>{RESTORE_BITRATE:.0f}kbps, "
-                f"LowFPS<={LOW_FPS:.0f}, Loop={BRB_VIDEO_LOOP}, Timeout={CLOUD_BRB_TIMEOUT}s, "
-                f"RawCacheReady={has_cached_brb_file()}",
+                f"Canvas={format_video_tuple(obs.current_video)}, AutoMatch={AUTO_MATCH_SOURCE}, "
+                f"VBRIngest={VBR_INGEST_MODE}). BRB='{OBS_SCENE_BRB}', Low=<={LOW_BITRATE:.0f}kbps, "
+                f"Restore>{RESTORE_BITRATE:.0f}kbps, LowFPS<={LOW_FPS:.0f}, Loop={BRB_VIDEO_LOOP}, "
+                f"Timeout={CLOUD_BRB_TIMEOUT}s, RawCacheReady={has_cached_brb_file()}",
                 flush=True,
             )
             break
@@ -2669,7 +2698,7 @@ async def run_controller():
             publishing = stats["publishing"]
             active_name = stats["name"]
             bw_video_kbps = stats["bw_video_kbps"]
-            kbps, eff_fps = tracker.update(stats)
+            kbps, instant_kbps, eff_fps = tracker.update(stats)
             now = time.monotonic()
 
             if state == "IDLE":
@@ -2715,9 +2744,8 @@ async def run_controller():
                     pending_target_video = None
 
             elif state == "LIVE":
-                in_warmup = (now - (live_started_at or 0.0)) < 5.0
+                in_warmup = (now - (live_started_at or 0.0)) < 6.0
                 low_fps_hit = (LOW_FPS > 0.0) and (eff_fps <= LOW_FPS)
-                video_dead = (bw_video_kbps is not None) and (bw_video_kbps <= 100.0)
 
                 # Only auto-adjust canvas if AUTO_MATCH_SOURCE was manually turned on
                 if AUTO_MATCH_SOURCE and (not in_warmup) and publishing and (now - last_video_sync_at >= 15.0):
@@ -2747,7 +2775,7 @@ async def run_controller():
                     tel = await obs.get_live_telemetry()
                     print(
                         f"[NOALBS] LIVE stats | ingest={stats['width']}x{stats['height']}@{stats['declared_fps']:.0f}fps "
-                        f"{kbps:.0f}kbps | canvas={format_video_tuple(obs.current_video)} | "
+                        f"avg={kbps:.0f}kbps inst={instant_kbps:.0f}kbps | canvas={format_video_tuple(obs.current_video)} | "
                         f"OBS={tel['fps']:.1f}fps frame_ms={tel['frame_ms']:.1f}ms cpu={tel['cpu']:.1f}% "
                         f"render_drop={tel['render_drop']} encode_drop={tel['encode_drop']} net_drop={tel['net_drop']}",
                         flush=True,
@@ -2755,6 +2783,7 @@ async def run_controller():
                     last_live_log_at = now
 
                 media_dead = False
+                media_playing_ok = False
                 if not in_warmup and publishing:
                     cursor, mstate = await obs.get_rtmp_cursor()
                     if mstate in ("OBS_MEDIA_STATE_ENDED", "OBS_MEDIA_STATE_STOPPED", "OBS_MEDIA_STATE_ERROR"):
@@ -2764,18 +2793,32 @@ async def run_controller():
                         cursor_stall_streak += 1
                     else:
                         cursor_stall_streak = 0
+                        if mstate == "OBS_MEDIA_STATE_PLAYING":
+                            media_playing_ok = True
                     last_cursor = cursor
                 else:
                     cursor_stall_streak = 0
+                    media_playing_ok = True
+
+                # VBR-aware health evaluation (prevents false BRB on static Desktop QVBR or low-motion IRL Pro scenes)
+                if VBR_INGEST_MODE:
+                    video_dead = (bw_video_kbps is not None) and (bw_video_kbps <= 25.0) and (not media_playing_ok)
+                    severe_bitrate_starve = (kbps <= 100.0) or (instant_kbps <= 15.0 and kbps <= LOW_BITRATE)
+                    low_bitrate_hit = severe_bitrate_starve or (
+                        (kbps <= LOW_BITRATE) and ((not media_playing_ok) or low_fps_hit)
+                    )
+                else:
+                    video_dead = (bw_video_kbps is not None) and (bw_video_kbps <= 100.0)
+                    low_bitrate_hit = kbps <= LOW_BITRATE
 
                 if not publishing:
                     low_streak += 1
                     needed_streak = 2
                     reason = "stream disconnected"
-                elif (not in_warmup) and (kbps <= LOW_BITRATE or low_fps_hit or video_dead or media_dead or cursor_stall_streak >= 3):
+                elif (not in_warmup) and (low_bitrate_hit or low_fps_hit or video_dead or media_dead or cursor_stall_streak >= 3):
                     low_streak += 1
                     needed_streak = 3
-                    if kbps <= LOW_BITRATE:
+                    if low_bitrate_hit:
                         reason = f"low bitrate ({kbps:.0f} <= {LOW_BITRATE:.0f} kbps)"
                     elif low_fps_hit:
                         reason = f"frame rate drop ({eff_fps:.0f} <= {LOW_FPS:.0f} fps)"
@@ -2808,27 +2851,29 @@ async def run_controller():
             elif state == "BRB":
                 elapsed = now - (brb_started_at or now)
                 fps_ok = (LOW_FPS <= 0.0) or (eff_fps > LOW_FPS)
-                video_ok = (bw_video_kbps is None) or (bw_video_kbps > 100.0)
+                min_vid_kbps = 25.0 if VBR_INGEST_MODE else 100.0
+                video_ok = (bw_video_kbps is None) or (bw_video_kbps > min_vid_kbps)
+                restore_kbps = max(kbps, instant_kbps)
 
-                # Drop dead half-open TCP publisher sockets so PC OBS can reconnect immediately
-                if publishing and kbps < 10.0:
+                # Drop dead half-open TCP publisher sockets quickly so Desktop OBS or IRL Pro can reconnect/swap immediately
+                if publishing and instant_kbps < 20.0:
                     zombie_streak += 1
-                    if zombie_streak >= 4:
-                        print("[NOALBS] Dropping stalled/zombie ingest socket to allow clean reconnect.", flush=True)
+                    if zombie_streak >= 3:
+                        print("[NOALBS] Dropping stalled/zombie ingest socket to allow clean reconnect or device swap.", flush=True)
                         drop_ingest_publisher()
                         zombie_streak = 0
                 else:
                     zombie_streak = 0
 
-                if publishing and (kbps > RESTORE_BITRATE) and fps_ok and video_ok:
+                if publishing and (restore_kbps > RESTORE_BITRATE) and fps_ok and video_ok:
                     restore_streak += 1
                     if restore_streak >= 2:
                         print(
-                            f"[NOALBS] Connection/speed restored ({kbps:.0f} kbps, {eff_fps:.0f} fps). "
+                            f"[NOALBS] Connection/speed restored ({restore_kbps:.0f} kbps, {eff_fps:.0f} fps). "
                             f"Switching back to '{OBS_SCENE_LIVE}'.",
                             flush=True,
                         )
-                        await obs.activate_main_scene(active_name, wait_for_frame=False)
+                        await obs.activate_main_scene(active_name, wait_for_frame=True)
                         await obs.ensure_streaming()
                         state = "LIVE"
                         live_started_at = now
@@ -3393,7 +3438,7 @@ s.close()
             local VID_STR
             VID_STR=$(echo "$OBS_TEST_OUTPUT" | grep "OK:VIDEO_SETTINGS:" | sed 's/OK:VIDEO_SETTINGS://')
             if echo "$VID_STR" | grep -q "^${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}\."; then
-                record_pass "OBS active video canvas verified (${VID_STR} | Auto-Match Source: ${AUTO_MATCH_SOURCE})."
+                record_pass "OBS active video canvas verified (${VID_STR} | Auto-Match Source: ${AUTO_MATCH_SOURCE} | VBR Ingest: ${VBR_INGEST_MODE})."
             else
                 record_warn "OBS active video canvas is ${VID_STR} (configured: ${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps | Auto-Match Source: ${AUTO_MATCH_SOURCE})."
             fi
@@ -3432,7 +3477,7 @@ s.close()
         if echo "$OBS_TEST_OUTPUT" | grep -q "OK:OBS_STATS:"; then
             local STATS_LINE
             STATS_LINE=$(echo "$OBS_TEST_OUTPUT" | grep "OK:OBS_STATS:" | sed 's/OK:OBS_STATS://')
-            record_pass "OBS runtime performance stats ($(get_obs_profile_label) | ${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps, ${OBS_BRIDGE_PRESET}/${OBS_BRIDGE_X264_PROFILE}, ${OBS_BRIDGE_THREADS}T, ${OBS_BRIDGE_BITRATE}kbps): ${STATS_LINE}."
+            record_pass "OBS runtime performance stats ($(get_obs_profile_label) | ${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps, ${OBS_BRIDGE_PRESET}/${OBS_BRIDGE_X264_PROFILE}, ${OBS_BRIDGE_THREADS}T, ${OBS_BRIDGE_BITRATE}kbps ${OBS_BRIDGE_RATE_CONTROL}): ${STATS_LINE}."
         fi
 
         if echo "$OBS_TEST_OUTPUT" | grep -qE "OK:BRB_PLAYBACK:(OBS_MEDIA_STATE_PLAYING|BROWSER)"; then
@@ -3506,7 +3551,7 @@ SYSCTL_EOF
 configure_optimizations() {
     clear 2>/dev/null || true
     echo -e "${GREEN}=== Optimizations ===${NC}"
-    echo "Current Chunk Size: $CHUNK_SIZE (Default: 8192)"
+    echo "Current Chunk Size: $CHUNK_SIZE (Default: 4096 — recommended for IRL Pro + Desktop OBS)"
     echo "Enter new Chunk Size (press Enter to keep current): "
     read -r input
     if [ -n "$input" ]; then
@@ -3818,7 +3863,7 @@ if p.exists():
             fi
         fi
 
-        echo -e "${GREEN}Starting Full Headless OBS container ('${OBS_SCENE_LIVE}' & '${OBS_SCENE_BRB}', $(get_obs_profile_label) ${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps ${OBS_BRIDGE_PRESET}/${OBS_BRIDGE_X264_PROFILE} ${OBS_BRIDGE_THREADS}T ${OBS_BRIDGE_BITRATE}kbps | Auto-Match=${AUTO_MATCH_SOURCE})...${NC}"
+        echo -e "${GREEN}Starting Full Headless OBS container ('${OBS_SCENE_LIVE}' & '${OBS_SCENE_BRB}', $(get_obs_profile_label) ${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps ${OBS_BRIDGE_PRESET}/${OBS_BRIDGE_X264_PROFILE} ${OBS_BRIDGE_THREADS}T ${OBS_BRIDGE_BITRATE}kbps ${OBS_BRIDGE_RATE_CONTROL} | VBR-Ingest=${VBR_INGEST_MODE} | Auto-Match=${AUTO_MATCH_SOURCE})...${NC}"
         local OBS_NET_ARGS=()
         local RELAY_HOST_TARGET="127.0.0.1"
         if [ "$(uname -s)" == "Linux" ]; then
@@ -3848,10 +3893,12 @@ if p.exists():
             -e "LOW_BITRATE=$LOW_BITRATE" \
             -e "RESTORE_BITRATE=$RESTORE_BITRATE" \
             -e "LOW_FPS=$LOW_FPS" \
+            -e "VBR_INGEST_MODE=$VBR_INGEST_MODE" \
             -e "BRB_VIDEO_URL=$BRB_VIDEO_URL" \
             -e "BRB_VIDEO_LOOP=$BRB_VIDEO_LOOP" \
             -e "CLOUD_BRB_TIMEOUT=$CLOUD_BRB_TIMEOUT" \
             -e "OBS_BRIDGE_BITRATE=$OBS_BRIDGE_BITRATE" \
+            -e "OBS_BRIDGE_RATE_CONTROL=$OBS_BRIDGE_RATE_CONTROL" \
             -e "OBS_BRIDGE_PROFILE=$OBS_BRIDGE_PROFILE" \
             -e "OBS_BRIDGE_RES=$OBS_BRIDGE_RES" \
             -e "OBS_BRIDGE_FPS=$OBS_BRIDGE_FPS" \
@@ -3885,8 +3932,8 @@ if p.exists():
     echo -e "Vertical stream:  rtmp://${DISPLAY_HOST}:${PORT_RTMP}/vertical"
     if [ "$NOALBS_ENABLED" == "true" ]; then
         echo -e "${CYAN}Disconnection Protection: ACTIVE (Full OBS Standby Mode)${NC}"
-        echo -e "  - Profile:    $(get_obs_profile_label) (${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps, ${OBS_BRIDGE_PRESET}/${OBS_BRIDGE_X264_PROFILE}, ${OBS_BRIDGE_THREADS}T, ${OBS_BRIDGE_BITRATE}kbps | Auto-Match=${AUTO_MATCH_SOURCE})"
-        echo -e "  - Main Scene: '${OBS_SCENE_LIVE}' (RTMP/RTMPS Ingest)"
+        echo -e "  - Profile:    $(get_obs_profile_label) (${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps, ${OBS_BRIDGE_PRESET}/${OBS_BRIDGE_X264_PROFILE}, ${OBS_BRIDGE_THREADS}T, ${OBS_BRIDGE_BITRATE}kbps ${OBS_BRIDGE_RATE_CONTROL} | VBR-Ingest=${VBR_INGEST_MODE} | Auto-Match=${AUTO_MATCH_SOURCE})"
+        echo -e "  - Main Scene: '${OBS_SCENE_LIVE}' (Desktop OBS & IRL Pro VBR/CBR Ingest)"
         echo -e "  - BRB Scene:  '${OBS_SCENE_BRB}' (MP4 URL: ${BRB_VIDEO_URL}, Loop=${BRB_VIDEO_LOOP})"
         echo -e "  - Trigger:    Disconnect OR <= ${LOW_BITRATE} kbps OR <= ${LOW_FPS} fps -> '${OBS_SCENE_BRB}' | > ${RESTORE_BITRATE} kbps & > ${LOW_FPS} fps -> '${OBS_SCENE_LIVE}'"
         echo -e "  - Timeout:    Disconnects stream, resets to '${OBS_SCENE_LIVE}', & enters standby after ${CLOUD_BRB_TIMEOUT}s in BRB"
@@ -4060,7 +4107,7 @@ while true; do
     echo -e "  RTMP Ingest:     rtmp://${DISPLAY_HOST}:${PORT_RTMP}/${APP_NAME}"
     echo -e "  Vertical Ingest: rtmp://${DISPLAY_HOST}:${PORT_RTMP}/vertical"
     if [ "$NOALBS_ENABLED" == "true" ]; then
-        echo -e "  OBS Protection:  ${GREEN}ENABLED${NC} ['${OBS_SCENE_LIVE}' <-> '${OBS_SCENE_BRB}' | <=${LOW_BITRATE}kbps / <=${LOW_FPS}fps | ${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps (${OBS_BRIDGE_THREADS}T, ${OBS_BRIDGE_BITRATE}k, AutoMatch:${AUTO_MATCH_SOURCE}) | Timeout:${CLOUD_BRB_TIMEOUT}s]"
+        echo -e "  OBS Protection:  ${GREEN}ENABLED${NC} ['${OBS_SCENE_LIVE}' <-> '${OBS_SCENE_BRB}' | <=${LOW_BITRATE}kbps / <=${LOW_FPS}fps | VBR-Ingest:${VBR_INGEST_MODE} | ${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps (${OBS_BRIDGE_THREADS}T, ${OBS_BRIDGE_BITRATE}k ${OBS_BRIDGE_RATE_CONTROL}, AutoMatch:${AUTO_MATCH_SOURCE}) | Timeout:${CLOUD_BRB_TIMEOUT}s]"
     else
         echo -e "  OBS Protection:  ${RED}DISABLED${NC} (Pure RTMP/RTMPS Mode — No OBS/NOALBS Installed)"
     fi
@@ -4068,7 +4115,7 @@ while true; do
     echo "1) Install Docker (if not installed)"
     echo "2) Configure Stream Keys (Horizontal)"
     echo "3) Configure Stream Keys (Vertical)"
-    echo "4) Configure OBS Setup & Security Key"
+    echo "4) Configure OBS / IRL Pro Setup & Security Key"
     echo "5) Configure IP Whitelist (Optional)"
     echo "6) Configure Domain / Reverse Proxy (Optional)"
     echo "7) Configure Optimizations (Chunk Size)"
