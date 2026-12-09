@@ -133,6 +133,7 @@ get_server_ip() {
 get_obs_profile_label() {
     case "${1:-$OBS_BRIDGE_PROFILE}" in
         hostinger_kvm2_1080p30)         echo "Hostinger KVM 2 1080p30 (4500k)" ;;
+        hostinger_kvm2_720p30)          echo "Hostinger KVM 2 Ultra-Smooth 720p30 (4500k)" ;;
         hostinger_kvm2_720p60_4500)     echo "Hostinger KVM 2 720p60 (4500k)" ;;
         hostinger_kvm2_1080p60_manual)  echo "Hostinger KVM 2 1080p60 (4500k)" ;;
         vps_1core_720p60)               echo "VPS 1-Core 720p60 (4500k)" ;;
@@ -973,18 +974,19 @@ select_obs_performance_profile() {
     echo -e "${GREEN}=== OBS VPS Performance Profiles (Hostinger KVM Tuned) ===${NC}"
     echo -e "Detected Host CPU: ${CYAN}${HOST_CPU} (${HOST_CORES} vCPU)${NC}"
     echo -e "Active Profile:    ${YELLOW}$(get_obs_profile_label) [${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps | ${OBS_BRIDGE_PRESET} | ${OBS_BRIDGE_X264_PROFILE} | ${OBS_BRIDGE_THREADS}T | ${OBS_BRIDGE_BITRATE}kbps ${OBS_BRIDGE_RATE_CONTROL}]${NC}"
-    echo -e "Auto-Match Feed:   ${CYAN}${AUTO_MATCH_SOURCE}${NC} (keep 'false' to lock server output at 1920x1080 @ 30fps for seamless Desktop <-> IRL Pro swaps)"
+    echo -e "Auto-Match Feed:   ${CYAN}${AUTO_MATCH_SOURCE}${NC} (keep 'false' to lock server output for seamless Desktop <-> IRL Pro swaps)"
     echo ""
-    echo "  1) Hostinger KVM 2 Smooth 1080p30 (Default) - 1920x1080 @ 30fps | ultrafast | baseline | 2T | 4500 kbps"
-    echo "  2) Hostinger KVM 2 Smooth 720p60            - 1280x720  @ 60fps | ultrafast | baseline | 2T | 4500 kbps"
-    echo "  3) Hostinger KVM 2 1080p60 (High CPU)       - 1920x1080 @ 60fps | ultrafast | baseline | 2T | 4500 kbps"
-    echo "  4) VPS 1-Core 720p60                        - 1280x720  @ 60fps | ultrafast | baseline | 1T | 4500 kbps"
-    echo "  5) VPS 1-Core Ultra-Light 720p30            - 1280x720  @ 30fps | ultrafast | baseline | 1T | 3500 kbps"
-    echo "  6) Hostinger KVM 4+ HQ 1080p30              - 1920x1080 @ 30fps | superfast | main     | 4T | 4500 kbps"
-    echo "  7) Hostinger KVM 4+ HQ 1080p60              - 1920x1080 @ 60fps | superfast | high     | 4T | 6000 kbps"
-    echo "  8) Custom Profile (Manual Resolution / FPS / Preset / Threads)"
-    echo "  9) Back"
-    echo -e "Select a profile [1-9]: \c"
+    echo "  1) Hostinger KVM 2 Smooth 1080p30 (Default)      - 1920x1080 @ 30fps | ultrafast | baseline | 2T | 4500 kbps"
+    echo "  2) Hostinger KVM 2 Ultra-Smooth 720p30 (Low CPU) - 1280x720  @ 30fps | ultrafast | baseline | 2T | 4500 kbps"
+    echo "  3) Hostinger KVM 2 Smooth 720p60                 - 1280x720  @ 60fps | ultrafast | baseline | 2T | 4500 kbps"
+    echo "  4) Hostinger KVM 2 1080p60 (High CPU)            - 1920x1080 @ 60fps | ultrafast | baseline | 2T | 4500 kbps"
+    echo "  5) VPS 1-Core 720p60                             - 1280x720  @ 60fps | ultrafast | baseline | 1T | 4500 kbps"
+    echo "  6) VPS 1-Core Ultra-Light 720p30                 - 1280x720  @ 30fps | ultrafast | baseline | 1T | 3500 kbps"
+    echo "  7) Hostinger KVM 4+ HQ 1080p30                   - 1920x1080 @ 30fps | superfast | main     | 4T | 4500 kbps"
+    echo "  8) Hostinger KVM 4+ HQ 1080p60                   - 1920x1080 @ 60fps | superfast | high     | 4T | 6000 kbps"
+    echo "  9) Custom Profile (Manual Resolution / FPS / Preset / Threads)"
+    echo " 10) Back"
+    echo -e "Select a profile [1-10]: \c"
     read -r prof_opt
 
     case $prof_opt in
@@ -1002,6 +1004,19 @@ select_obs_performance_profile() {
             sleep 1
             ;;
         2)
+            OBS_BRIDGE_PROFILE="hostinger_kvm2_720p30"
+            OBS_BRIDGE_RES="1280x720"
+            OBS_BRIDGE_FPS="30"
+            OBS_BRIDGE_PRESET="ultrafast"
+            OBS_BRIDGE_X264_PROFILE="baseline"
+            OBS_BRIDGE_THREADS="2"
+            OBS_BRIDGE_BITRATE="4500"
+            AUTO_MATCH_SOURCE="false"
+            save_config
+            echo -e "${GREEN}Applied Hostinger KVM 2 Ultra-Smooth 720p30 (4500 kbps) profile.${NC}"
+            sleep 1
+            ;;
+        3)
             OBS_BRIDGE_PROFILE="hostinger_kvm2_720p60_4500"
             OBS_BRIDGE_RES="1280x720"
             OBS_BRIDGE_FPS="60"
@@ -1014,7 +1029,7 @@ select_obs_performance_profile() {
             echo -e "${GREEN}Applied Hostinger KVM 2 Smooth 720p60 (4500 kbps) profile.${NC}"
             sleep 1
             ;;
-        3)
+        4)
             OBS_BRIDGE_PROFILE="hostinger_kvm2_1080p60_manual"
             OBS_BRIDGE_RES="1920x1080"
             OBS_BRIDGE_FPS="60"
@@ -1026,7 +1041,7 @@ select_obs_performance_profile() {
             echo -e "${GREEN}Applied Hostinger KVM 2 1080p60 (4500 kbps) profile.${NC}"
             sleep 1
             ;;
-        4)
+        5)
             OBS_BRIDGE_PROFILE="vps_1core_720p60"
             OBS_BRIDGE_RES="1280x720"
             OBS_BRIDGE_FPS="60"
@@ -1039,7 +1054,7 @@ select_obs_performance_profile() {
             echo -e "${GREEN}Applied VPS 1-Core 720p60 (4500 kbps) profile.${NC}"
             sleep 1
             ;;
-        5)
+        6)
             OBS_BRIDGE_PROFILE="vps_1core_720p30"
             OBS_BRIDGE_RES="1280x720"
             OBS_BRIDGE_FPS="30"
@@ -1052,7 +1067,7 @@ select_obs_performance_profile() {
             echo -e "${GREEN}Applied VPS 1-Core Ultra-Light 720p30 profile.${NC}"
             sleep 1
             ;;
-        6)
+        7)
             OBS_BRIDGE_PROFILE="vps_4core_1080p30"
             OBS_BRIDGE_RES="1920x1080"
             OBS_BRIDGE_FPS="30"
@@ -1065,7 +1080,7 @@ select_obs_performance_profile() {
             echo -e "${GREEN}Applied Hostinger KVM 4+ HQ 1080p30 profile.${NC}"
             sleep 1
             ;;
-        7)
+        8)
             OBS_BRIDGE_PROFILE="vps_4core_1080p60_manual"
             OBS_BRIDGE_RES="1920x1080"
             OBS_BRIDGE_FPS="60"
@@ -1077,7 +1092,7 @@ select_obs_performance_profile() {
             echo -e "${GREEN}Applied Hostinger KVM 4+ HQ 1080p60 profile.${NC}"
             sleep 1
             ;;
-        8)
+        9)
             OBS_BRIDGE_PROFILE="custom"
             echo -e "Select Resolution (Current: ${OBS_BRIDGE_RES}):"
             echo "  1) 1920x1080"
@@ -1133,7 +1148,7 @@ select_obs_performance_profile() {
             save_config
             sleep 1
             ;;
-        9|"") return ;;
+        10|"") return ;;
         *) echo -e "${RED}Invalid option${NC}"; sleep 1 ;;
     esac
 }
@@ -1634,7 +1649,7 @@ basic_ini["Audio"] = {
 with open(os.path.join(profile_dir, "basic.ini"), "w", encoding="utf-8") as f:
     basic_ini.write(f, space_around_delimiters=False)
 
-# Hostinger shared AMD EPYC x264 tuning (lowest CPU path for smooth 1080p30 output)
+# Hostinger shared AMD EPYC x264 tuning (low-latency sliced threads to stay well under 33.3ms/frame)
 host_cores = os.cpu_count() or 2
 if host_cores <= 1:
     effective_x264_threads = 1
@@ -1645,9 +1660,10 @@ elif host_cores <= 4:
 else:
     effective_x264_threads = min(OBS_BRIDGE_THREADS, max(host_cores - 2, 4), 6)
 
+sliced_mode = "1" if host_cores <= 2 else "0"
 x264_opts = [
     f"threads={effective_x264_threads}",
-    "sliced-threads=0",
+    f"sliced-threads={sliced_mode}",
     "sync-lookahead=0",
     "rc-lookahead=0",
     "bframes=0",
@@ -1691,7 +1707,7 @@ service_json = {
 with open(os.path.join(profile_dir, "service.json"), "w", encoding="utf-8") as f:
     json.dump(service_json, f, indent=2)
 
-# 4. OBS Scene Collection: 'main' (Universal VBR/CBR RTMP feed) + 'brb' (Native FFmpeg Media Source, zero Chromium)
+# 4. OBS Scene Collection: 'main' (Zero-stall VBR/B-frame RTMP feed) + 'brb' (Native FFmpeg Media Source)
 ingest_url = f"rtmp://127.0.0.1:{PORT_RTMP}/{APP_NAME}"
 if OBS_KEY:
     ingest_url = f"{ingest_url}/{OBS_KEY}"
@@ -1711,7 +1727,7 @@ else:
     brb_settings = {
         "is_local_file": False,
         "input": BRB_VIDEO_URL,
-        "buffering_mb": 2,
+        "buffering_mb": 1,
         "reconnect_delay_sec": 1,
         "restart_on_activate": True,
         "clear_on_media_end": False,
@@ -1763,8 +1779,8 @@ def make_scene_item(item_id, name, source_uuid):
         "crop_bottom": 0,
         "id": item_id,
         "group_item_backup": False,
-        "scale_filter": "disable",
-        "blend_method": "default",
+        "scale_filter": "point",
+        "blend_method": "srgb_off",
         "blend_type": "normal",
         "show_transition": {"duration": 0},
         "hide_transition": {"duration": 0},
@@ -1820,8 +1836,8 @@ scene_collection = {
                 "is_local_file": False,
                 "input": ingest_url,
                 "input_format": "",
-                "ffmpeg_options": "rtmp_live=live rtmp_buffer=1500 fflags=genpts+discardcorrupt",
-                "buffering_mb": 3,
+                "ffmpeg_options": "rtmp_live=live rtmp_buffer=500 fflags=nobuffer+discardcorrupt flags=low_delay analyzeduration=500000 probesize=500000 threads=1",
+                "buffering_mb": 0,
                 "speed_percent": 100,
                 "reconnect_delay_sec": 1,
                 "restart_on_activate": True,
@@ -1883,7 +1899,7 @@ scene_collection = {
 with open(os.path.join(scenes_dir, "CookieRTMPS.json"), "w", encoding="utf-8") as f:
     json.dump(scene_collection, f, indent=2)
 
-# 5. Local Nginx-RTMP Ingest Receiver (VBR/CBR & Mobile IRL Pro VFR friendly)
+# 5. Local Nginx-RTMP Ingest Receiver (interleave off prevents VBR B-frame timestamp stalls)
 allow_rules = "            allow publish 127.0.0.1;\n"
 ip_entries = []
 for raw_ip in ACCEPTED_IP.replace(",", " ").split():
@@ -1918,7 +1934,7 @@ rtmp {{
     server {{
         listen {PORT_RTMP};
         chunk_size {CHUNK_SIZE};
-        buflen 1500ms;
+        buflen 1000ms;
         timeout 15s;
         ping 5s;
         ping_timeout 5s;
@@ -1927,7 +1943,7 @@ rtmp {{
             live on;
             record off;
             meta copy;
-            interleave on;
+            interleave off;
             wait_key on;
             wait_video on;
             drop_idle_publisher 10s;
@@ -1939,7 +1955,7 @@ rtmp {{
             live on;
             record off;
             meta copy;
-            interleave on;
+            interleave off;
             drop_idle_publisher 10s;
 {allow_rules}{on_publish_directive}            push rtmp://{RELAY_HOST}:{INTERNAL_RTMP_PORT}/vertical;
         }}
@@ -2466,8 +2482,8 @@ class OBSClient:
                     "is_local_file": False,
                     "input": target_url,
                     "input_format": "",
-                    "ffmpeg_options": "rtmp_live=live rtmp_buffer=1500 fflags=genpts+discardcorrupt",
-                    "buffering_mb": 3,
+                    "ffmpeg_options": "rtmp_live=live rtmp_buffer=500 fflags=nobuffer+discardcorrupt flags=low_delay analyzeduration=500000 probesize=500000 threads=1",
+                    "buffering_mb": 0,
                     "speed_percent": 100,
                     "reconnect_delay_sec": 1,
                     "restart_on_activate": True,
@@ -2544,7 +2560,7 @@ class OBSClient:
             input_settings = {
                 "is_local_file": False,
                 "input": BRB_VIDEO_URL,
-                "buffering_mb": 2,
+                "buffering_mb": 1,
                 "reconnect_delay_sec": 1,
                 "restart_on_activate": True,
                 "close_when_inactive": True,
@@ -2780,6 +2796,12 @@ async def run_controller():
                         f"render_drop={tel['render_drop']} encode_drop={tel['encode_drop']} net_drop={tel['net_drop']}",
                         flush=True,
                     )
+                    if tel["frame_ms"] > 33.3:
+                        print(
+                            f"[NOALBS] WARNING: VPS OBS frame render time ({tel['frame_ms']:.1f}ms) exceeds 33.3ms for 30fps; "
+                            f"if video stutters on shared vCPUs, select Profile 2 (720p30) in Menu 8 -> 12.",
+                            flush=True,
+                        )
                     last_live_log_at = now
 
                 media_dead = False
@@ -3088,7 +3110,7 @@ async def main():
                     cfg = {
                         "is_local_file": False,
                         "input": BRB_VIDEO_URL,
-                        "buffering_mb": 2,
+                        "buffering_mb": 1,
                         "reconnect_delay_sec": 1,
                         "restart_on_activate": True,
                         "close_when_inactive": True,
@@ -3139,9 +3161,9 @@ export PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR/pulse"
 mkdir -p "$XDG_RUNTIME_DIR" "$PULSE_RUNTIME_PATH"
 chmod 700 "$XDG_RUNTIME_DIR"
 
-# Parallelize LLVMpipe software OpenGL across host vCPUs for smooth 1080p30 rendering
+# Keep LLVMpipe software OpenGL to 1 thread on <=2 vCPU hosts so x264 & FFmpeg have zero spinlock contention
 CPU_CORES=$(nproc 2>/dev/null || echo 2)
-if [ "$CPU_CORES" -le 1 ]; then
+if [ "$CPU_CORES" -le 2 ]; then
     export LP_NUM_THREADS=1
 elif [ "$CPU_CORES" -le 4 ]; then
     export LP_NUM_THREADS=2
