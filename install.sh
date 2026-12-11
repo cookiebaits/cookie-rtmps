@@ -77,8 +77,8 @@ LOW_BITRATE="350"
 RESTORE_BITRATE="500"
 LOW_FPS="15"
 VBR_INGEST_MODE="true"
-INGEST_BUFFER_MB="3"
-INGEST_PREBUFFER_SEC="2"
+INGEST_BUFFER_MB="1"
+INGEST_PREBUFFER_SEC="1"
 CLOUD_BRB="false"
 BRB_VIDEO_URL="https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4"
 BRB_VIDEO_LOOP="true"
@@ -248,15 +248,19 @@ sync_and_preserve_installation() {
         found_config="$CONFIG_FILE"
     fi
 
-    # Normalize defaults / migrate prior 60fps default profiles to locked 1920x1080 @ 30fps (Auto-Match off)
+    # Normalize defaults & migrate prior overly large 3MB/2s buffer defaults that starved VBR desktop streams
     [ -z "$OBS_SCENE_LIVE" ] && OBS_SCENE_LIVE="main"
     [ -z "$OBS_SCENE_BRB" ] && OBS_SCENE_BRB="brb"
     [ -z "$LOW_BITRATE" ] && LOW_BITRATE="350"
     [ -z "$RESTORE_BITRATE" ] && RESTORE_BITRATE="500"
     [ -z "$LOW_FPS" ] && LOW_FPS="15"
     [ -z "$VBR_INGEST_MODE" ] && VBR_INGEST_MODE="true"
-    [ -z "$INGEST_BUFFER_MB" ] && INGEST_BUFFER_MB="3"
-    [ -z "$INGEST_PREBUFFER_SEC" ] && INGEST_PREBUFFER_SEC="2"
+    if [ -z "$INGEST_BUFFER_MB" ] || [ "$INGEST_BUFFER_MB" == "3" ]; then
+        INGEST_BUFFER_MB="1"
+    fi
+    if [ -z "$INGEST_PREBUFFER_SEC" ] || [ "$INGEST_PREBUFFER_SEC" == "2" ]; then
+        INGEST_PREBUFFER_SEC="1"
+    fi
     [ -z "$OBS_BRIDGE_RATE_CONTROL" ] && OBS_BRIDGE_RATE_CONTROL="CBR"
     [ -z "$CHUNK_SIZE" ] && CHUNK_SIZE="4096"
     [ -z "$BRB_VIDEO_URL" ] && BRB_VIDEO_URL="https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4"
@@ -1162,7 +1166,7 @@ configure_noalbs() {
         clear 2>/dev/null || true
         echo -e "${GREEN}=== Disconnection Protection & Full Headless OBS (NOALBS) ===${NC}"
         if [ "$NOALBS_ENABLED" == "true" ]; then
-            echo -e "Status: ${GREEN}ENABLED (Full OBS Studio + NOALBS Protection Active)${NC}"
+            echo -e "Status: ${GREEN}ENABLED (Full Latest OBS Studio + NOALBS Protection Active)${NC}"
             echo -e "${CYAN}Flow: Standby ('${OBS_SCENE_LIVE}') -> Pre-Buffer (${INGEST_PREBUFFER_SEC}s / ${INGEST_BUFFER_MB}MB cushion) -> Live ('${OBS_SCENE_LIVE}') <-> Drop ('${OBS_SCENE_BRB}') -> Timeout -> Offline Standby${NC}"
         else
             echo -e "Status: ${RED}DISABLED (Pure RTMP/RTMPS Mode — OBS & NOALBS Will NOT Be Installed)${NC}"
@@ -1276,12 +1280,12 @@ configure_noalbs() {
                 sleep 1
                 ;;
             9)
-                echo -e "Enter OBS Media Source Buffering MB (2-4 recommended, default 3, current: ${INGEST_BUFFER_MB}): \c"
+                echo -e "Enter OBS Media Source Buffering MB (0-2 recommended for VBR, default 1, current: ${INGEST_BUFFER_MB}): \c"
                 read -r buf_in
-                if [[ "$buf_in" =~ ^[0-9]+$ ]] && [ "$buf_in" -ge 1 ] && [ "$buf_in" -le 8 ]; then
+                if [[ "$buf_in" =~ ^[0-9]+$ ]] && [ "$buf_in" -ge 0 ] && [ "$buf_in" -le 4 ]; then
                     INGEST_BUFFER_MB="$buf_in"
                 fi
-                echo -e "Enter Pre-Live Cushion Pause in seconds (1-5 recommended, default 2, current: ${INGEST_PREBUFFER_SEC}): \c"
+                echo -e "Enter Pre-Live Cushion Pause in seconds (0-3 recommended, default 1, current: ${INGEST_PREBUFFER_SEC}): \c"
                 read -r pre_in
                 if [[ "$pre_in" =~ ^[0-9]+$ ]] && [ "$pre_in" -ge 0 ] && [ "$pre_in" -le 10 ]; then
                     INGEST_PREBUFFER_SEC="$pre_in"
@@ -1455,8 +1459,9 @@ generate_lightweight_obs_bridge() {
     local BRIDGE_DIR="$SCRIPT_DIR/obs-bridge"
     mkdir -p "$BRIDGE_DIR"
 
+    # Full latest OBS Studio (33.x with FFmpeg 8 & Mesa 26 LLVMpipe) on Ubuntu 26.04 LTS (Resolute)
     cat << 'DOCKERFILE_EOF' > "$BRIDGE_DIR/Dockerfile"
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV DISPLAY=:99
@@ -1469,8 +1474,7 @@ ENV QT_QPA_PLATFORM=xcb
 
 RUN echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \
     && printf 'Acquire::ForceIPv4 "true";\nAcquire::Languages "none";\nAcquire::http::Timeout "15";\nAcquire::Retries "2";\n' > /etc/apt/apt.conf.d/99fast \
-    && printf 'deb http://mirrors.edge.kernel.org/ubuntu/ noble main universe\ndeb http://mirrors.edge.kernel.org/ubuntu/ noble-updates main universe\ndeb http://mirrors.edge.kernel.org/ubuntu/ noble-security main universe\n' > /etc/apt/sources.list \
-    && printf 'deb [trusted=yes] http://ppa.launchpadcontent.net/obsproject/obs-studio/ubuntu noble main\n' > /etc/apt/sources.list.d/obs-studio.list \
+    && printf 'deb [trusted=yes] http://ppa.launchpadcontent.net/obsproject/obs-studio/ubuntu resolute main\n' > /etc/apt/sources.list.d/obs-studio.list \
     && (apt-get update || (rm -f /etc/apt/sources.list.d/obs-studio.list && apt-get update)) \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -1484,13 +1488,14 @@ RUN echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \
         nginx-light \
         obs-studio \
         pulseaudio \
+        pulseaudio-utils \
         python3 \
         python3-websockets \
         xvfb \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
     && command -v obs >/dev/null \
-    && find /usr/lib -name "obs-websocket.so" | grep -q .
+    && find /usr/lib /usr/local/lib -name "obs-websocket.so" 2>/dev/null | grep -q .
 
 WORKDIR /opt/obs-bridge
 COPY setup_obs.py noalbs_controller.py test_obs_ws.py brb.html entrypoint.sh /opt/obs-bridge/
@@ -1532,7 +1537,7 @@ OBS_SCENE_LIVE = os.environ.get("OBS_SCENE_LIVE", "main")
 OBS_SCENE_BRB = os.environ.get("OBS_SCENE_BRB", "brb")
 BRB_VIDEO_URL = os.environ.get("BRB_VIDEO_URL", "https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4")
 BRB_VIDEO_LOOP = os.environ.get("BRB_VIDEO_LOOP", "true")
-INGEST_BUFFER_MB = max(1, min(8, int(os.environ.get("INGEST_BUFFER_MB", "3"))))
+INGEST_BUFFER_MB = max(0, min(4, int(os.environ.get("INGEST_BUFFER_MB", "1"))))
 OBS_BRIDGE_BITRATE = int(os.environ.get("OBS_BRIDGE_BITRATE", "4500"))
 OBS_BRIDGE_RATE_CONTROL = os.environ.get("OBS_BRIDGE_RATE_CONTROL", "CBR").upper()
 OBS_BRIDGE_RES = os.environ.get("OBS_BRIDGE_RES", "1920x1080")
@@ -1625,7 +1630,7 @@ for ini_name in ("global.ini", "user.ini"):
     with open(os.path.join(obs_root, ini_name), "w", encoding="utf-8") as f:
         cfg.write(f, space_around_delimiters=False)
 
-# 2. OBS Encoding Profile (Configurable 1920x1080 @ 30fps or 60fps for smooth VPS output)
+# 2. OBS Encoding Profile
 audio_bitrate = "128" if OBS_BRIDGE_THREADS <= 1 else "160"
 
 basic_ini = configparser.ConfigParser()
@@ -1670,7 +1675,7 @@ basic_ini["Audio"] = {
 with open(os.path.join(profile_dir, "basic.ini"), "w", encoding="utf-8") as f:
     basic_ini.write(f, space_around_delimiters=False)
 
-# Hostinger shared AMD EPYC x264 tuning (low-latency sliced threads to stay well under frame budget)
+# Frame-pipelined x264 tuning (sliced-threads=0 eliminates per-frame barrier stalls on shared vCPUs)
 host_cores = os.cpu_count() or 2
 if host_cores <= 1:
     effective_x264_threads = 1
@@ -1681,10 +1686,9 @@ elif host_cores <= 4:
 else:
     effective_x264_threads = min(OBS_BRIDGE_THREADS, max(host_cores - 2, 4), 6)
 
-sliced_mode = "1" if host_cores <= 2 else "0"
 x264_opts = [
     f"threads={effective_x264_threads}",
-    f"sliced-threads={sliced_mode}",
+    "sliced-threads=0",
     "sync-lookahead=0",
     "rc-lookahead=0",
     "bframes=0",
@@ -1729,13 +1733,11 @@ with open(os.path.join(profile_dir, "service.json"), "w", encoding="utf-8") as f
     json.dump(service_json, f, indent=2)
 
 # 4. OBS Scene Collection:
-# - 'main': Buffered timestamp-paced RTMP Media Source (buffering_mb=2..4, close_when_inactive=false, restart_on_activate=false)
-# - 'brb': Looping local MP4 Media Source (zero Chromium)
+# - 'main': Low-jitter loopback RTMP Media Source (rtmp_buffer=500 matches Nginx buflen 500ms)
+# - 'brb': Local cached MP4 with close_when_inactive=True so BRB uses 0% CPU while 'main' is live
 ingest_url = f"rtmp://127.0.0.1:{PORT_RTMP}/{APP_NAME}"
 if OBS_KEY:
     ingest_url = f"{ingest_url}/{OBS_KEY}"
-
-rtmp_buffer_ms = INGEST_BUFFER_MB * 650
 
 should_loop = BRB_VIDEO_LOOP.lower() == "true"
 if is_valid_cached_mp4(BRB_CACHE_PATH):
@@ -1743,8 +1745,8 @@ if is_valid_cached_mp4(BRB_CACHE_PATH):
         "is_local_file": True,
         "local_file": BRB_CACHE_PATH,
         "looping": should_loop,
-        "restart_on_activate": False,
-        "close_when_inactive": False,
+        "restart_on_activate": True,
+        "close_when_inactive": True,
         "clear_on_media_end": False,
         "hw_decode": False,
     }
@@ -1752,10 +1754,10 @@ else:
     brb_settings = {
         "is_local_file": False,
         "input": BRB_VIDEO_URL,
-        "buffering_mb": 2,
+        "buffering_mb": 1,
         "reconnect_delay_sec": 1,
-        "restart_on_activate": False,
-        "close_when_inactive": False,
+        "restart_on_activate": True,
+        "close_when_inactive": True,
         "clear_on_media_end": False,
         "hw_decode": False,
     }
@@ -1861,7 +1863,7 @@ scene_collection = {
                 "is_local_file": False,
                 "input": ingest_url,
                 "input_format": "",
-                "ffmpeg_options": f"rtmp_live=live rtmp_buffer={rtmp_buffer_ms} fflags=discardcorrupt",
+                "ffmpeg_options": "rtmp_live=live rtmp_buffer=500",
                 "buffering_mb": INGEST_BUFFER_MB,
                 "speed_percent": 100,
                 "reconnect_delay_sec": 1,
@@ -1924,7 +1926,7 @@ scene_collection = {
 with open(os.path.join(scenes_dir, "CookieRTMPS.json"), "w", encoding="utf-8") as f:
     json.dump(scene_collection, f, indent=2)
 
-# 5. Local Nginx-RTMP Ingest Receiver (interleave off prevents VBR B-frame timestamp stalls)
+# 5. Local Nginx-RTMP Ingest Receiver (interleave on + sync 10ms + buflen 500ms prevents A/V DTS stalls)
 allow_rules = "            allow publish 127.0.0.1;\n"
 ip_entries = []
 for raw_ip in ACCEPTED_IP.replace(",", " ").split():
@@ -1959,7 +1961,7 @@ rtmp {{
     server {{
         listen {PORT_RTMP};
         chunk_size {CHUNK_SIZE};
-        buflen 1500ms;
+        buflen 500ms;
         timeout 15s;
         ping 5s;
         ping_timeout 5s;
@@ -1968,7 +1970,8 @@ rtmp {{
             live on;
             record off;
             meta copy;
-            interleave off;
+            interleave on;
+            sync 10ms;
             wait_key on;
             wait_video on;
             drop_idle_publisher 10s;
@@ -1980,7 +1983,8 @@ rtmp {{
             live on;
             record off;
             meta copy;
-            interleave off;
+            interleave on;
+            sync 10ms;
             drop_idle_publisher 10s;
 {allow_rules}{on_publish_directive}            push rtmp://{RELAY_HOST}:{INTERNAL_RTMP_PORT}/vertical;
         }}
@@ -2050,8 +2054,8 @@ LOW_BITRATE = float(os.environ.get("LOW_BITRATE", "350"))
 RESTORE_BITRATE = float(os.environ.get("RESTORE_BITRATE", "500"))
 LOW_FPS = float(os.environ.get("LOW_FPS", "15"))
 VBR_INGEST_MODE = os.environ.get("VBR_INGEST_MODE", "true").lower() == "true"
-INGEST_BUFFER_MB = max(1, min(8, int(os.environ.get("INGEST_BUFFER_MB", "3"))))
-INGEST_PREBUFFER_SEC = max(0.0, min(10.0, float(os.environ.get("INGEST_PREBUFFER_SEC", "2"))))
+INGEST_BUFFER_MB = max(0, min(4, int(os.environ.get("INGEST_BUFFER_MB", "1"))))
+INGEST_PREBUFFER_SEC = max(0.0, min(10.0, float(os.environ.get("INGEST_PREBUFFER_SEC", "1"))))
 BRB_VIDEO_URL = os.environ.get("BRB_VIDEO_URL", "https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4")
 BRB_VIDEO_LOOP = os.environ.get("BRB_VIDEO_LOOP", "true").lower() == "true"
 CLOUD_BRB_TIMEOUT = int(os.environ.get("CLOUD_BRB_TIMEOUT", "300"))
@@ -2090,7 +2094,6 @@ def normalize_feed_video(width, height, raw_fps):
     w = max(320, min(3840, (int(width) // 2) * 2))
     h = max(240, min(2160, (int(height) // 2) * 2))
 
-    # Handle exact NTSC fractional rates and nginx-rtmp integer-truncated values (59 -> 59.94, 29 -> 29.97)
     if (59.8 <= raw_fps <= 59.98) or raw_fps == 59.0:
         fps_num, fps_den = 60000, 1001
     elif 59.98 < raw_fps <= 60.5:
@@ -2361,7 +2364,6 @@ class OBSClient:
         return self.current_video
 
     async def update_scene_bounds(self, width, height):
-        """Keep both 'main' and 'brb' full-screen scene items fitted to the adjusted canvas dimensions."""
         targets = [
             (OBS_SCENE_LIVE, "RTMP_Ingest_Source"),
             (OBS_SCENE_BRB, BRB_SOURCE_NAME),
@@ -2396,7 +2398,6 @@ class OBSClient:
             )
 
     async def sync_video_to_feed(self, target_video, allow_restart_stream=False):
-        """Auto-adjust OBS base/output resolution & FPS to match incoming RTMP feed (only when enabled)."""
         if not AUTO_MATCH_SOURCE or not target_video:
             return False
 
@@ -2492,10 +2493,20 @@ class OBSClient:
                 allow_error=True,
             )
 
-    async def prime_rtmp_ingest(self, active_stream_name):
+    async def stop_rtmp_source(self):
+        await self.call(
+            "TriggerMediaInputAction",
+            {
+                "inputName": "RTMP_Ingest_Source",
+                "mediaAction": "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_STOP",
+            },
+            allow_error=True,
+        )
+
+    async def prime_rtmp_ingest(self, active_stream_name, force_restart=True):
         """
-        Ensure RTMP_Ingest_Source is pointed at the stream without ever re-applying SetInputSettings
-        once configured (re-applying SetInputSettings in ffmpeg_source_update forces a media teardown).
+        Point RTMP_Ingest_Source at the active stream and cleanly restart on a fresh keyframe
+        so no stale or lagged frames carry over from standby or a prior drop.
         """
         target_url = f"rtmp://127.0.0.1:{PORT_RTMP}/{APP_NAME}"
         if active_stream_name:
@@ -2504,7 +2515,6 @@ class OBSClient:
             target_url = f"{target_url}/{OBS_KEY}"
 
         if target_url != self.current_ingest_url:
-            rtmp_buffer_ms = INGEST_BUFFER_MB * 650
             await self.call(
                 "SetInputSettings",
                 {
@@ -2513,7 +2523,7 @@ class OBSClient:
                         "is_local_file": False,
                         "input": target_url,
                         "input_format": "",
-                        "ffmpeg_options": f"rtmp_live=live rtmp_buffer={rtmp_buffer_ms} fflags=discardcorrupt",
+                        "ffmpeg_options": "rtmp_live=live rtmp_buffer=500",
                         "buffering_mb": INGEST_BUFFER_MB,
                         "speed_percent": 100,
                         "reconnect_delay_sec": 1,
@@ -2530,6 +2540,17 @@ class OBSClient:
             self.current_ingest_url = target_url
             return
 
+        if force_restart:
+            await self.call(
+                "TriggerMediaInputAction",
+                {
+                    "inputName": "RTMP_Ingest_Source",
+                    "mediaAction": "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART",
+                },
+                allow_error=True,
+            )
+            return
+
         _, mstate = await self.get_rtmp_cursor()
         if mstate in ("OBS_MEDIA_STATE_ENDED", "OBS_MEDIA_STATE_STOPPED", "OBS_MEDIA_STATE_ERROR", ""):
             await self.call(
@@ -2543,10 +2564,10 @@ class OBSClient:
 
     async def activate_main_scene(self, active_stream_name, build_cushion=True):
         """
-        Build a brief playback cushion on RTMP_Ingest_Source before switching to 'main'
-        via SetCurrentProgramScene so timestamp pacing absorbs network jitter.
+        Restart RTMP_Ingest_Source cleanly on a fresh keyframe, wait a brief cushion,
+        switch to 'main', and stop BRB_Media_Source so only ONE decoder runs while live.
         """
-        await self.prime_rtmp_ingest(active_stream_name)
+        await self.prime_rtmp_ingest(active_stream_name, force_restart=True)
 
         if build_cushion and INGEST_PREBUFFER_SEC > 0:
             deadline = time.monotonic() + INGEST_PREBUFFER_SEC
@@ -2556,6 +2577,7 @@ class OBSClient:
                     break
 
         await self.set_scene(OBS_SCENE_LIVE)
+        await self.stop_brb_source()
 
     async def get_rtmp_cursor(self):
         res = await self.call(
@@ -2569,14 +2591,14 @@ class OBSClient:
         return data.get("mediaCursor"), data.get("mediaState", "")
 
     async def configure_brb_source(self, mode):
-        """Apply clean non-overlay ffmpeg_source settings for BRB MP4 playback."""
+        """Apply clean non-overlay ffmpeg_source settings with close_when_inactive=True for 0% live CPU."""
         if mode == "local_cache":
             input_settings = {
                 "is_local_file": True,
                 "local_file": BRB_CACHE_PATH,
                 "looping": BRB_VIDEO_LOOP,
-                "restart_on_activate": False,
-                "close_when_inactive": False,
+                "restart_on_activate": True,
+                "close_when_inactive": True,
                 "clear_on_media_end": False,
                 "hw_decode": False,
             }
@@ -2584,10 +2606,10 @@ class OBSClient:
             input_settings = {
                 "is_local_file": False,
                 "input": BRB_VIDEO_URL,
-                "buffering_mb": 2,
+                "buffering_mb": 1,
                 "reconnect_delay_sec": 1,
-                "restart_on_activate": False,
-                "close_when_inactive": False,
+                "restart_on_activate": True,
+                "close_when_inactive": True,
                 "clear_on_media_end": False,
                 "hw_decode": False,
             }
@@ -2606,8 +2628,8 @@ class OBSClient:
 
     async def activate_brb_scene(self):
         """
-        Switch to BRB scene via SetCurrentProgramScene without tearing down RTMP_Ingest_Source,
-        so incoming frames immediately refill the buffer cushion when the feed recovers.
+        Switch to BRB scene, ensure BRB MP4 is playing, and stop RTMP_Ingest_Source
+        to flush stale/corrupt ingest frames and free 100% of decode CPU.
         """
         preferred_mode = "local_cache" if has_cached_brb_file() else "remote_stream"
         input_kind = await self.get_input_kind(BRB_SOURCE_NAME)
@@ -2616,6 +2638,7 @@ class OBSClient:
             if self.brb_mode != preferred_mode:
                 await self.configure_brb_source(preferred_mode)
             await self.set_scene(OBS_SCENE_BRB)
+            await self.stop_rtmp_source()
             await self.ensure_streaming()
             st = await self.call("GetMediaInputStatus", {"inputName": BRB_SOURCE_NAME}, allow_error=True)
             mstate = st.get("responseData", {}).get("mediaState", "")
@@ -2631,6 +2654,7 @@ class OBSClient:
             print(f"[NOALBS] BRB scene active (kind=ffmpeg_source, mode={preferred_mode}, state={mstate or 'playing'}, loop={BRB_VIDEO_LOOP}).", flush=True)
         else:
             await self.set_scene(OBS_SCENE_BRB)
+            await self.stop_rtmp_source()
             await self.ensure_streaming()
             print(f"[NOALBS] BRB scene active (kind={input_kind or 'unknown'}, loop={BRB_VIDEO_LOOP}).", flush=True)
 
@@ -2703,6 +2727,8 @@ async def run_controller():
             await obs.connect()
             await obs.ensure_stopped()
             await obs.set_scene(OBS_SCENE_LIVE)
+            await obs.stop_brb_source()
+            await obs.stop_rtmp_source()
             print(
                 f"[NOALBS] Connected to OBS WebSocket (STANDBY on '{OBS_SCENE_LIVE}', "
                 f"Canvas={format_video_tuple(obs.current_video)}, Cushion={INGEST_BUFFER_MB}MB/{INGEST_PREBUFFER_SEC:.1f}s, "
@@ -2728,6 +2754,7 @@ async def run_controller():
     cooldown_until = 0.0
     last_cursor = None
     cursor_stall_streak = 0
+    media_recover_at = 0.0
     mismatch_streak = 0
     pending_target_video = None
     last_video_sync_at = 0.0
@@ -2745,7 +2772,6 @@ async def run_controller():
                 if now < cooldown_until:
                     pass
                 elif publishing:
-                    # Wait briefly for RTMP onMetaData if Auto-Match is explicitly enabled
                     if AUTO_MATCH_SOURCE:
                         for _ in range(8):
                             if stats["width"] >= 320 and stats["height"] >= 240 and stats["declared_fps"] > 0:
@@ -2771,6 +2797,7 @@ async def run_controller():
                     )
                     await obs.activate_main_scene(active_name, build_cushion=True)
                     if not get_ingest_stats()["publishing"]:
+                        await obs.stop_rtmp_source()
                         continue
                     await obs.ensure_streaming()
                     state = "LIVE"
@@ -2789,7 +2816,6 @@ async def run_controller():
                 in_warmup = (now - (live_started_at or 0.0)) < 6.0
                 low_fps_hit = (LOW_FPS > 0.0) and (eff_fps <= LOW_FPS)
 
-                # Only auto-adjust canvas if AUTO_MATCH_SOURCE was manually turned on
                 if AUTO_MATCH_SOURCE and (not in_warmup) and publishing and (now - last_video_sync_at >= 15.0):
                     live_target = normalize_feed_video(stats["width"], stats["height"], stats["declared_fps"])
                     if live_target and not video_settings_match(obs.current_video, live_target):
@@ -2822,33 +2848,45 @@ async def run_controller():
                         f"render_drop={tel['render_drop']} encode_drop={tel['encode_drop']} net_drop={tel['net_drop']}",
                         flush=True,
                     )
-                    if tel["frame_ms"] > (1000.0 / max(tel["fps"], 30.0)):
+                    target_fps = (obs.current_video[2] / max(obs.current_video[3], 1)) if obs.current_video else 30.0
+                    budget_ms = 1000.0 / max(target_fps, 15.0)
+                    if tel["frame_ms"] > budget_ms:
                         print(
-                            f"[NOALBS] WARNING: VPS OBS frame render time ({tel['frame_ms']:.1f}ms) exceeds frame budget; "
-                            f"if video stutters on shared vCPUs, select Profile 2 (720p30) in Menu 8 -> 13.",
+                            f"[NOALBS] WARNING: VPS OBS frame render time ({tel['frame_ms']:.1f}ms) exceeds {budget_ms:.1f}ms budget; "
+                            f"match desktop FPS to {int(round(target_fps))}fps or select Profile 2 (720p30) in Menu 8 -> 13.",
                             flush=True,
                         )
                     last_live_log_at = now
 
                 media_dead = False
                 media_playing_ok = False
+                bytes_flowing = (instant_kbps > 50.0) and ((bw_video_kbps is None) or (bw_video_kbps > 25.0))
                 if not in_warmup and publishing:
                     cursor, mstate = await obs.get_rtmp_cursor()
                     if mstate in ("OBS_MEDIA_STATE_ENDED", "OBS_MEDIA_STATE_STOPPED", "OBS_MEDIA_STATE_ERROR"):
-                        media_dead = True
-                        cursor_stall_streak += 1
-                    elif cursor is not None and last_cursor is not None and (cursor - last_cursor) <= 50 and mstate == "OBS_MEDIA_STATE_PLAYING":
+                        if bytes_flowing and (now - media_recover_at >= 4.0):
+                            print(
+                                f"[NOALBS] RTMP_Ingest_Source reported {mstate} while feed is active ({instant_kbps:.0f} kbps); restarting source cleanly.",
+                                flush=True,
+                            )
+                            await obs.prime_rtmp_ingest(active_name, force_restart=True)
+                            media_recover_at = now
+                            cursor_stall_streak = 0
+                        else:
+                            media_dead = True
+                            cursor_stall_streak += 1
+                    elif (not bytes_flowing) and cursor is not None and last_cursor is not None and (cursor - last_cursor) <= 50 and mstate == "OBS_MEDIA_STATE_PLAYING":
                         cursor_stall_streak += 1
                     else:
                         cursor_stall_streak = 0
-                        if mstate in ("OBS_MEDIA_STATE_PLAYING", "OBS_MEDIA_STATE_BUFFERING"):
+                        if mstate in ("OBS_MEDIA_STATE_PLAYING", "OBS_MEDIA_STATE_BUFFERING", "OBS_MEDIA_STATE_OPENING"):
                             media_playing_ok = True
                     last_cursor = cursor
                 else:
                     cursor_stall_streak = 0
                     media_playing_ok = True
 
-                # VBR-aware health evaluation (prevents false BRB on static Desktop QVBR or low-motion IRL Pro scenes)
+                # VBR-aware health evaluation
                 if VBR_INGEST_MODE:
                     video_dead = (bw_video_kbps is not None) and (bw_video_kbps <= 25.0) and (not media_playing_ok)
                     severe_bitrate_starve = (kbps <= 100.0) or (instant_kbps <= 15.0 and kbps <= LOW_BITRATE)
@@ -2903,7 +2941,6 @@ async def run_controller():
                 video_ok = (bw_video_kbps is None) or (bw_video_kbps > min_vid_kbps)
                 restore_kbps = max(kbps, instant_kbps)
 
-                # Drop dead half-open TCP publisher sockets quickly so Desktop OBS or IRL Pro can reconnect/swap immediately
                 if publishing and instant_kbps < 20.0:
                     zombie_streak += 1
                     if zombie_streak >= 3:
@@ -2918,18 +2955,20 @@ async def run_controller():
                     if restore_streak >= 2:
                         print(
                             f"[NOALBS] Connection/speed restored ({restore_kbps:.0f} kbps, {eff_fps:.0f} fps). "
-                            f"Switching back to '{OBS_SCENE_LIVE}' with cushion ready.",
+                            f"Restarting RTMP ingest cleanly and switching back to '{OBS_SCENE_LIVE}'.",
                             flush=True,
                         )
-                        await obs.activate_main_scene(active_name, build_cushion=False)
+                        await obs.activate_main_scene(active_name, build_cushion=True)
                         await obs.ensure_streaming()
                         state = "LIVE"
-                        live_started_at = now
-                        last_live_log_at = now
+                        live_started_at = time.monotonic()
+                        last_live_log_at = live_started_at
                         low_streak = 0
                         restore_streak = 0
                         zombie_streak = 0
                         brb_started_at = None
+                        last_cursor = None
+                        cursor_stall_streak = 0
                         mismatch_streak = 0
                         pending_target_video = None
                 else:
@@ -2942,6 +2981,7 @@ async def run_controller():
                         )
                         await obs.ensure_stopped()
                         await obs.stop_brb_source()
+                        await obs.stop_rtmp_source()
                         drop_ingest_publisher()
                         await obs.set_scene(OBS_SCENE_LIVE)
                         tracker.reset()
@@ -3094,16 +3134,19 @@ async def main():
         assert "RTMP_Ingest_Source" in main_sources, f"Missing RTMP_Ingest_Source in {main_sources}"
         ingest_info, _ = await call("GetInputSettings", {"inputName": "RTMP_Ingest_Source"})
         ingest_cfg = ingest_info.get("inputSettings", {})
-        assert int(ingest_cfg.get("buffering_mb", 0)) >= 2, f"Expected buffered ingest >= 2MB, got {ingest_cfg}"
+        buf_mb = int(ingest_cfg.get("buffering_mb", 0))
+        assert 0 <= buf_mb <= 4, f"Expected low-jitter ingest buffer 0..4MB, got {ingest_cfg}"
         assert not ingest_cfg.get("close_when_inactive", True), f"Expected close_when_inactive=False, got {ingest_cfg}"
         assert not ingest_cfg.get("restart_on_activate", True), f"Expected restart_on_activate=False, got {ingest_cfg}"
-        print(f"OK:MAIN_SOURCE_VERIFIED:buffer={ingest_cfg.get('buffering_mb')}MB")
+        print(f"OK:MAIN_SOURCE_VERIFIED:buffer={buf_mb}MB")
 
         brb_items, _ = await call("GetSceneItemList", {"sceneName": SCENE_BRB})
         brb_sources = [i["sourceName"] for i in brb_items.get("sceneItems", [])]
         assert BRB_SOURCE_NAME in brb_sources, f"Missing {BRB_SOURCE_NAME} in {brb_sources}"
         brb_info, _ = await call("GetInputSettings", {"inputName": BRB_SOURCE_NAME})
         brb_kind = brb_info.get("inputKind", "unknown")
+        brb_cfg = brb_info.get("inputSettings", {})
+        assert brb_cfg.get("close_when_inactive", False) is True, f"Expected BRB close_when_inactive=True, got {brb_cfg}"
         print(f"OK:BRB_SOURCE_VERIFIED:{brb_kind}")
 
         svc, _ = await call("GetStreamServiceSettings")
@@ -3131,8 +3174,8 @@ async def main():
                         "is_local_file": True,
                         "local_file": BRB_CACHE_PATH,
                         "looping": BRB_VIDEO_LOOP,
-                        "restart_on_activate": False,
-                        "close_when_inactive": False,
+                        "restart_on_activate": True,
+                        "close_when_inactive": True,
                         "clear_on_media_end": False,
                         "hw_decode": False,
                     }
@@ -3140,10 +3183,10 @@ async def main():
                     cfg = {
                         "is_local_file": False,
                         "input": BRB_VIDEO_URL,
-                        "buffering_mb": 2,
+                        "buffering_mb": 1,
                         "reconnect_delay_sec": 1,
-                        "restart_on_activate": False,
-                        "close_when_inactive": False,
+                        "restart_on_activate": True,
+                        "close_when_inactive": True,
                         "clear_on_media_end": False,
                         "hw_decode": False,
                     }
@@ -3171,6 +3214,7 @@ async def main():
             await call("SetCurrentProgramScene", {"sceneName": SCENE_LIVE})
             if brb_kind == "ffmpeg_source":
                 await call("TriggerMediaInputAction", {"inputName": BRB_SOURCE_NAME, "mediaAction": "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_STOP"}, allow_error=True)
+            await call("TriggerMediaInputAction", {"inputName": "RTMP_Ingest_Source", "mediaAction": "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_STOP"}, allow_error=True)
             cur2 = (await call("GetCurrentProgramScene"))[0].get("currentProgramSceneName")
             assert cur2 == SCENE_LIVE, f"Expected '{SCENE_LIVE}', got '{cur2}'"
             print("OK:SCENE_SWITCH_ROUNDTRIP")
@@ -3191,14 +3235,16 @@ export PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR/pulse"
 mkdir -p "$XDG_RUNTIME_DIR" "$PULSE_RUNTIME_PATH"
 chmod 700 "$XDG_RUNTIME_DIR"
 
-# Keep LLVMpipe software OpenGL to 1 thread on <=2 vCPU hosts so x264 & FFmpeg have zero spinlock contention
+# Parallelize Mesa LLVMpipe software compositing across available vCPUs to stay under 33.3ms frame budget
 CPU_CORES=$(nproc 2>/dev/null || echo 2)
-if [ "$CPU_CORES" -le 2 ]; then
+if [ "$CPU_CORES" -le 1 ]; then
     export LP_NUM_THREADS=1
-elif [ "$CPU_CORES" -le 4 ]; then
+elif [ "$CPU_CORES" -le 2 ]; then
     export LP_NUM_THREADS=2
-else
+elif [ "$CPU_CORES" -le 4 ]; then
     export LP_NUM_THREADS=3
+else
+    export LP_NUM_THREADS=4
 fi
 export MESA_NO_ERROR=1
 
@@ -3227,7 +3273,7 @@ fi
 
 python3 /opt/obs-bridge/setup_obs.py
 
-# Ensure no stale OBS sentinel folder triggers Safe Mode prompt
+# Ensure no stale OBS sentinel folder triggers Safe Mode (which disables WebSocket in OBS 33+)
 rm -rf /root/.config/obs-studio/.sentinel
 
 # Start Nginx-RTMP Ingest Receiver
@@ -3356,7 +3402,7 @@ s.close()
         record_fail "CookieRTMPS RTMP port ${EXPECTED_RELAY_PORT} failed RTMP handshake."
     fi
 
-    # 2. WireGuard & IP Whitelist Checks (supports both space- and comma-separated ACCEPTED_IP)
+    # 2. WireGuard & IP Whitelist Checks
     echo -e "${CYAN}--- 2. IP Whitelist & WireGuard Checks ---${NC}"
     if [ -n "$ACCEPTED_IP" ]; then
         record_pass "IP Whitelist configured: ${ACCEPTED_IP}"
@@ -3464,7 +3510,6 @@ s.close()
             record_warn "Remote BRB MP4 URL could not be verified (${BRB_VIDEO_URL})."
         fi
 
-        # Wait up to 10s for OBS WebSocket port before running live API verification
         for _ in $(seq 1 20); do
             if docker exec cookie-rtmps-obs python3 -c "import socket; s=socket.create_connection(('127.0.0.1', int('$OBS_WS_PORT')), 0.5); s.close()" 2>/dev/null; then
                 break
@@ -3472,7 +3517,6 @@ s.close()
             sleep 0.5
         done
 
-        # Live OBS WebSocket v5 API, Standby State, BRB MP4 Playback & Performance Stats Verification
         local OBS_TEST_OUTPUT
         OBS_TEST_OUTPUT=$(docker exec cookie-rtmps-obs python3 /opt/obs-bridge/test_obs_ws.py 2>&1)
 
@@ -3507,7 +3551,7 @@ s.close()
         fi
 
         if echo "$OBS_TEST_OUTPUT" | grep -q "OK:MAIN_SOURCE_VERIFIED"; then
-            record_pass "Scene '${OBS_SCENE_LIVE}' contains buffered RTMP_Ingest_Source (${INGEST_BUFFER_MB}MB cushion, close_when_inactive=false, restart_on_activate=false)."
+            record_pass "Scene '${OBS_SCENE_LIVE}' contains low-jitter RTMP_Ingest_Source (${INGEST_BUFFER_MB}MB buffer, rtmp_buffer=500ms, interleaved)."
         else
             record_fail "Scene '${OBS_SCENE_LIVE}' RTMP_Ingest_Source verification failed."
         fi
@@ -3515,7 +3559,7 @@ s.close()
         if echo "$OBS_TEST_OUTPUT" | grep -q "OK:BRB_SOURCE_VERIFIED"; then
             local BRB_KIND
             BRB_KIND=$(echo "$OBS_TEST_OUTPUT" | grep "OK:BRB_SOURCE_VERIFIED:" | sed 's/OK:BRB_SOURCE_VERIFIED://')
-            record_pass "Scene '${OBS_SCENE_BRB}' contains full-screen BRB_Media_Source (kind=${BRB_KIND:-unknown}, Loop=${BRB_VIDEO_LOOP}, Timeout=${CLOUD_BRB_TIMEOUT}s)."
+            record_pass "Scene '${OBS_SCENE_BRB}' contains BRB_Media_Source (kind=${BRB_KIND:-unknown}, close_when_inactive=true, Loop=${BRB_VIDEO_LOOP}, Timeout=${CLOUD_BRB_TIMEOUT}s)."
         else
             record_fail "Scene '${OBS_SCENE_BRB}' missing BRB_Media_Source."
         fi
@@ -3778,7 +3822,7 @@ build_and_run() {
         docker rmi -f cookie-rtmps-obs 2>/dev/null || true
     fi
 
-    # Build CookieRTMPS image using optimized Dockerfile (skips slow apt-get upgrade & reuses unchanged image)
+    # Build CookieRTMPS image using optimized Dockerfile
     local FAST_DOCKERFILE="/tmp/cookie-rtmps.Dockerfile.fast"
     local RELAY_BUILD_DF="$SCRIPT_DIR/Dockerfile"
     if generate_fast_relay_dockerfile "$FAST_DOCKERFILE"; then
@@ -3808,9 +3852,6 @@ build_and_run() {
     echo -e "${GREEN}Starting CookieRTMPS container...${NC}"
     docker rm -v -f cookie-rtmps cookie-rtmps-obs 2>/dev/null || true
 
-    # When Disconnection Protection is enabled, cookie-rtmps listens on loopback 127.0.0.1:19359
-    # while the Full OBS Bridge receives public/WireGuard/stunnel RTMP on PORT_RTMP and feeds cookie-rtmps seamlessly.
-    # When Disabled, cookie-rtmps binds directly to PORT_RTMP with zero OBS/NOALBS components installed.
     local RTMP_PORT_BINDING="${PORT_RTMP}:1935"
     local RELAY_ACCEPTED_IP="$ACCEPTED_IP"
     if [ "$NOALBS_ENABLED" == "true" ]; then
@@ -3873,7 +3914,6 @@ build_and_run() {
         sleep 0.5
     done
 
-    # Ensure multi-IP / WireGuard CIDR whitelist entries (space- or comma-separated) are split into separate Nginx directives in Pure RTMP mode
     if [ "$NOALBS_ENABLED" != "true" ] && [[ "$ACCEPTED_IP" == *" "* || "$ACCEPTED_IP" == *","* ]]; then
         docker exec cookie-rtmps python3 -c '
 import pathlib
@@ -3906,7 +3946,7 @@ if p.exists():
         if [ "${FORCE_REBUILD:-0}" != "1" ] && [ -n "$OBS_HASH" ] && [ "$EXISTING_OBS_HASH" == "$OBS_HASH" ]; then
             echo -e "${GREEN}Full Headless OBS Bridge image is already up to date (skipping rebuild).${NC}"
         else
-            echo -e "${GREEN}Building Full Headless OBS Disconnection Protection Bridge...${NC}"
+            echo -e "${GREEN}Building Full Headless OBS Disconnection Protection Bridge (Ubuntu 26.04 + OBS Studio 33.x)...${NC}"
             if ! DOCKER_BUILDKIT=1 docker build --label "cookie.obs.hash=${OBS_HASH}" -t cookie-rtmps-obs ./obs-bridge; then
                 echo -e "${RED}Failed to build OBS Bridge image.${NC}"
                 echo -e "Press Enter to continue..."
