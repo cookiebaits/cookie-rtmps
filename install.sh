@@ -65,6 +65,9 @@ CHUNK_SIZE="4096"
 PORT_RTMP="1935"
 INTERNAL_RTMP_PORT="19359"
 
+# Baseline VPS: Hostinger KVM 2 (2 vCPU cores, 8 GB RAM, 100 GB NVMe).
+# The auto profile below sizes OBS output for that plan.
+
 # NOALBS & Full Headless OBS Disconnection Protection Settings (Disabled by default)
 NOALBS_ENABLED="false"
 FALLBACK_MODE="obs"
@@ -156,26 +159,29 @@ apply_auto_obs_profile() {
     AUTO_MATCH_SOURCE="true"
     OBS_BRIDGE_RATE_CONTROL="CBR"
 
-    # 1080p30 is the floor on every VPS, including 1 vCPU.
-    OBS_BRIDGE_RES="1920x1080"
+    # Auto output is always 30 fps. A 60 fps feed is turned down to 30 fps
+    # smoothly. This keeps VPS CPU and upload low.
+    OBS_BRIDGE_FPS="30"
     OBS_BRIDGE_X264_PROFILE="main"
 
     if [ "$cores" -ge 4 ]; then
-        OBS_BRIDGE_PROFILE="vps_4core_1080p60_manual"
-        OBS_BRIDGE_FPS="60"
+        OBS_BRIDGE_PROFILE="vps_4core_1080p30"
+        OBS_BRIDGE_RES="1920x1080"
         OBS_BRIDGE_PRESET="superfast"
-        if [ "$cores" -gt 6 ]; then OBS_BRIDGE_THREADS="6"; else OBS_BRIDGE_THREADS="$cores"; fi
-        OBS_BRIDGE_BITRATE="6000"
+        if [ "$cores" -gt 4 ]; then OBS_BRIDGE_THREADS="4"; else OBS_BRIDGE_THREADS="$cores"; fi
+        OBS_BRIDGE_BITRATE="4500"
     elif [ "$cores" -ge 2 ] && [ "$mem_mb" -ge 3500 ]; then
+        # Hostinger KVM 2 (2 vCPU / 8 GB RAM): 1080p30, ultrafast, 2 threads, 4500 kbps CBR.
         OBS_BRIDGE_PROFILE="hostinger_kvm2_1080p30"
-        OBS_BRIDGE_FPS="30"
+        OBS_BRIDGE_RES="1920x1080"
         OBS_BRIDGE_PRESET="ultrafast"
         OBS_BRIDGE_THREADS="2"
         OBS_BRIDGE_BITRATE="4500"
     else
-        # 1 vCPU (or small RAM): lightest 1080p30 path. 3000 kbps keeps the upload safe.
-        OBS_BRIDGE_PROFILE="vps_1core_1080p30"
-        OBS_BRIDGE_FPS="30"
+        # 1 vCPU (or small RAM): 1080p30 overloads one core (decode + encode).
+        # 720p30 keeps video smooth. 1080p30 stays as a manual menu option.
+        OBS_BRIDGE_PROFILE="vps_1core_720p30"
+        OBS_BRIDGE_RES="1280x720"
         OBS_BRIDGE_PRESET="ultrafast"
         OBS_BRIDGE_THREADS="1"
         OBS_BRIDGE_BITRATE="3000"
@@ -996,12 +1002,12 @@ select_obs_performance_profile() {
     echo -e "Active Profile:    ${YELLOW}$(get_obs_profile_label) [${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps | ${OBS_BRIDGE_PRESET} | ${OBS_BRIDGE_X264_PROFILE} | ${OBS_BRIDGE_THREADS}T | ${OBS_BRIDGE_BITRATE}kbps ${OBS_BRIDGE_RATE_CONTROL}]${NC}"
     echo -e "Auto-Match Feed:   ${CYAN}${AUTO_MATCH_SOURCE}${NC} (keep 'false' to lock server output for seamless Desktop <-> IRL Pro swaps)"
     echo ""
-    echo "  1) Hostinger KVM 2 Smooth 1080p30 (Default)      - 1920x1080 @ 30fps | ultrafast | main     | 2T | 4500 kbps"
+    echo "  1) Auto (Recommended) - 1 core = 720p30 | 2 cores (Hostinger KVM 2) = 1080p30 | 4+ = HQ 1080p30"
     echo "  2) Hostinger KVM 2 Ultra-Smooth 720p30 (Low CPU) - 1280x720  @ 30fps | ultrafast | main     | 2T | 4500 kbps"
     echo "  3) Hostinger KVM 2 Smooth 720p60                 - 1280x720  @ 60fps | ultrafast | main     | 2T | 4500 kbps"
     echo "  4) Hostinger KVM 2 1080p60 (High CPU)            - 1920x1080 @ 60fps | ultrafast | main     | 2T | 4500 kbps"
     echo "  5) VPS 1-Core 720p60                             - 1280x720  @ 60fps | ultrafast | main     | 1T | 4500 kbps"
-    echo "  6) VPS 1-Core Lite 1080p30 (Minimum 1080p)      - 1920x1080 @ 30fps | ultrafast | main     | 1T | 3000 kbps"
+                echo "  6) VPS 1-Core Lite 1080p30 (High CPU)           - 1920x1080 @ 30fps | ultrafast | main     | 1T | 3000 kbps"
     echo "  7) Hostinger KVM 4+ HQ 1080p30                   - 1920x1080 @ 30fps | superfast | main     | 4T | 4500 kbps"
     echo "  8) Hostinger KVM 4+ HQ 1080p60                   - 1920x1080 @ 60fps | superfast | high     | 4T | 6000 kbps"
     echo "  9) Custom Profile (Manual Resolution / FPS / Preset / Threads)"
@@ -1011,16 +1017,9 @@ select_obs_performance_profile() {
 
     case $prof_opt in
         1)
-            OBS_BRIDGE_PROFILE="hostinger_kvm2_1080p30"
-            OBS_BRIDGE_RES="1920x1080"
-            OBS_BRIDGE_FPS="30"
-            OBS_BRIDGE_PRESET="ultrafast"
-            OBS_BRIDGE_X264_PROFILE="main"
-            OBS_BRIDGE_THREADS="2"
-            OBS_BRIDGE_BITRATE="4500"
-            AUTO_MATCH_SOURCE="true"
+            apply_auto_obs_profile
             save_config
-            echo -e "${GREEN}Applied Hostinger KVM 2 Smooth 1080p30 (4500 kbps, Auto-Match on) profile.${NC}"
+            echo -e "${GREEN}Applied Auto profile: $(get_obs_profile_label) (${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps, ${OBS_BRIDGE_THREADS}T, ${OBS_BRIDGE_BITRATE} kbps, Auto-Match on).${NC}"
             sleep 1
             ;;
         2)
@@ -1732,16 +1731,8 @@ x264_opts = [
 if host_cores <= 2:
     x264_opts.extend(["subme=0", "me=dia", "trellis=0", "partitions=none", "8x8dct=0", "psy=0"])
 
-if host_cores <= 1:
-    # 1 vCPU must still hold 1080p30. Drop every optional x264 stage.
-    x264_opts.extend(["direct=none", "mixed-refs=0", "chroma-me=0"])
-
 if OBS_BRIDGE_X264_PROFILE == "baseline":
     x264_opts.append("cabac=0")
-
-if OBS_BRIDGE_RATE_CONTROL == "CBR":
-    # Filler bits keep the output bitrate flat, so the uplink does not spike.
-    x264_opts.append("nal-hrd=cbr")
 
 stream_encoder_json = {
     "bitrate": OBS_BRIDGE_BITRATE,
@@ -2625,6 +2616,23 @@ class OBSClient:
                 allow_error=True,
             )
 
+    async def wait_for_rtmp_playing(self, timeout=6.0):
+        """Wait until the ingest source is decoding, so the stream starts with video."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not get_ingest_stats()["publishing"]:
+                return False
+            _, mstate = await self.get_rtmp_cursor()
+            if mstate == "OBS_MEDIA_STATE_PLAYING":
+                await asyncio.sleep(0.3)
+                return True
+            await asyncio.sleep(0.25)
+        print(
+            "[NOALBS] Ingest source is not playing yet; starting stream and watching for recovery.",
+            flush=True,
+        )
+        return False
+
     async def activate_main_scene(self, active_stream_name, build_cushion=True):
         """
         Restart RTMP_Ingest_Source cleanly on a fresh keyframe, wait a brief cushion,
@@ -2862,6 +2870,7 @@ async def run_controller():
                     if not get_ingest_stats()["publishing"]:
                         await obs.stop_rtmp_source()
                         continue
+                    await obs.wait_for_rtmp_playing(timeout=6.0)
                     await obs.ensure_streaming()
                     state = "LIVE"
                     live_started_at = time.monotonic()
@@ -2916,7 +2925,7 @@ async def run_controller():
                     if tel["frame_ms"] > budget_ms:
                         print(
                             f"[NOALBS] WARNING: VPS OBS frame render time ({tel['frame_ms']:.1f}ms) exceeds {budget_ms:.1f}ms budget; "
-                            f"send {int(round(target_fps))}fps from the encoder or select Profile 2 (720p30) in Menu 8 -> 13.",
+                            f"select Profile 1 (Auto) in Menu 8 -> 13, or send {int(round(target_fps))}fps from the encoder.",
                             flush=True,
                         )
                     last_live_log_at = now
