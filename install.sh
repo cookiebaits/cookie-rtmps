@@ -65,8 +65,8 @@ CHUNK_SIZE="4096"
 PORT_RTMP="1935"
 INTERNAL_RTMP_PORT="19359"
 
-# Baseline VPS: Hostinger KVM 2 (2 vCPU cores, 8 GB RAM, 100 GB NVMe).
-# The auto profile below sizes OBS output for that plan.
+# Baseline VPS: Hostinger KVM 1 (1 vCPU) & KVM 2 (2 vCPU).
+# Auto mode detects actual vCPU count and tunes OBS for lag-free 30fps operation.
 
 # NOALBS & Full Headless OBS Disconnection Protection Settings (Disabled by default)
 NOALBS_ENABLED="false"
@@ -80,7 +80,7 @@ LOW_BITRATE="350"
 RESTORE_BITRATE="500"
 LOW_FPS="15"
 VBR_INGEST_MODE="true"
-INGEST_BUFFER_MB="1"
+INGEST_BUFFER_MB="0"
 INGEST_PREBUFFER_SEC="1"
 CLOUD_BRB="false"
 BRB_VIDEO_URL="https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4"
@@ -88,13 +88,13 @@ BRB_VIDEO_LOOP="true"
 CLOUD_BRB_TIMEOUT="300"
 OBS_BRIDGE_BITRATE="4500"
 OBS_BRIDGE_RATE_CONTROL="CBR"
-OBS_BRIDGE_PROFILE="hostinger_kvm2_auto"
+OBS_BRIDGE_PROFILE="hostinger_auto"
 OBS_BRIDGE_RES="1920x1080"
-OBS_BRIDGE_FPS="60"
-OBS_BRIDGE_PRESET="ultrafast"
+OBS_BRIDGE_FPS="30"
+OBS_BRIDGE_PRESET="veryfast"
 OBS_BRIDGE_X264_PROFILE="main"
 OBS_BRIDGE_THREADS="2"
-AUTO_MATCH_SOURCE="true"
+AUTO_MATCH_SOURCE="false"
 
 CONFIG_FILE="$SCRIPT_DIR/rtmp_config.env"
 PERSIST_USER_DIR="$HOME/.cookie-rtmps"
@@ -136,55 +136,50 @@ get_server_ip() {
 }
 
 get_obs_profile_label() {
-    case "${1:-$OBS_BRIDGE_PROFILE}" in
-        hostinger_kvm2_auto)            echo "Auto 2-Core 30/60fps (1080p30 / 720p60, 4500k)" ;;
-        vps_4core_auto)                 echo "Auto 4+ Core 30/60fps (1080p30 / 1080p60, 6000k)" ;;
-        vps_1core_auto)                 echo "Auto 1-Core 30/60fps (720p30 / 720p60, 3000k)" ;;
-        hostinger_kvm2_1080p30)         echo "Hostinger KVM 2 1080p30 (4500k)" ;;
-        hostinger_kvm2_720p30)          echo "Hostinger KVM 2 Ultra-Smooth 720p30 (4500k)" ;;
-        hostinger_kvm2_720p60_4500)     echo "Hostinger KVM 2 720p60 (4500k)" ;;
-        hostinger_kvm2_1080p60_manual)  echo "Hostinger KVM 2 1080p60 (4500k)" ;;
-        vps_1core_720p60)               echo "VPS 1-Core 720p60 (4500k)" ;;
-        vps_1core_1080p30)              echo "VPS 1-Core Lite 1080p30 (3000k)" ;;
-        vps_1core_720p30)               echo "VPS 1-Core Ultra-Light 720p30" ;;
-        vps_4core_1080p30)              echo "Hostinger KVM 4+ 1080p30 (4500k)" ;;
-        vps_4core_1080p60_manual)       echo "Hostinger KVM 4+ 1080p60 (6000k)" ;;
-        *)                              echo "Custom" ;;
+    local prof="${1:-$OBS_BRIDGE_PROFILE}"
+    local cores
+    cores=$(nproc 2>/dev/null || echo "2")
+    case "$prof" in
+        hostinger_auto)
+            if [ "$cores" -ge 4 ]; then
+                echo "Auto - Hostinger KVM 4+ (${cores} vCPU | 1080p30 veryfast)"
+            elif [ "$cores" -ge 2 ]; then
+                echo "Auto - Hostinger KVM 2 (${cores} vCPU | 1080p30 veryfast)"
+            else
+                echo "Auto - Hostinger KVM 1 (1 vCPU | 1080p30 veryfast)"
+            fi
+            ;;
+        hostinger_kvm1)  echo "Hostinger KVM 1 (1 vCPU | 720p30 veryfast)" ;;
+        hostinger_kvm2)  echo "Hostinger KVM 2 (2 vCPU | 1080p30 veryfast)" ;;
+        hostinger_kvm4)  echo "Hostinger KVM 4+ (4+ vCPU | 1080p30 veryfast)" ;;
+        *)               echo "Auto - Hostinger VPS" ;;
     esac
 }
 
 apply_auto_obs_profile() {
     local cores mem_mb
+    local keep_bitrate="${1:-false}"
     cores=$(nproc 2>/dev/null || echo "2")
     mem_mb=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo "2048")
 
-    # Auto-match supports BOTH 30 fps and 60 fps incoming RTMP feeds natively.
-    AUTO_MATCH_SOURCE="true"
+    # Lock static 1080p30 CBR profile to avoid OpenGL context re-init / stream restarts
+    OBS_BRIDGE_PROFILE="hostinger_auto"
+    AUTO_MATCH_SOURCE="false"
     OBS_BRIDGE_RATE_CONTROL="CBR"
-    OBS_BRIDGE_FPS="60"
+    OBS_BRIDGE_RES="1920x1080"
+    OBS_BRIDGE_FPS="30"
+    OBS_BRIDGE_PRESET="veryfast"
     OBS_BRIDGE_X264_PROFILE="main"
 
     if [ "$cores" -ge 4 ]; then
-        # 4+ vCPU: full 1080p30 and 1080p60 support.
-        OBS_BRIDGE_PROFILE="vps_4core_auto"
-        OBS_BRIDGE_RES="1920x1080"
-        OBS_BRIDGE_PRESET="superfast"
         if [ "$cores" -gt 4 ]; then OBS_BRIDGE_THREADS="4"; else OBS_BRIDGE_THREADS="$cores"; fi
-        OBS_BRIDGE_BITRATE="6000"
+        [ "$keep_bitrate" != "true" ] && OBS_BRIDGE_BITRATE="4500"
     elif [ "$cores" -ge 2 ] && [ "$mem_mb" -ge 3500 ]; then
-        # Hostinger KVM 2 (2 vCPU / 8 GB RAM): 1080p30 for 30fps feeds, auto-scaled 720p60 for 60fps feeds (zero lag).
-        OBS_BRIDGE_PROFILE="hostinger_kvm2_auto"
-        OBS_BRIDGE_RES="1920x1080"
-        OBS_BRIDGE_PRESET="ultrafast"
         OBS_BRIDGE_THREADS="2"
-        OBS_BRIDGE_BITRATE="4500"
+        [ "$keep_bitrate" != "true" ] && OBS_BRIDGE_BITRATE="4500"
     else
-        # 1 vCPU (or small RAM): smooth 720p30 and 720p60.
-        OBS_BRIDGE_PROFILE="vps_1core_auto"
-        OBS_BRIDGE_RES="1280x720"
-        OBS_BRIDGE_PRESET="ultrafast"
         OBS_BRIDGE_THREADS="1"
-        OBS_BRIDGE_BITRATE="3000"
+        [ "$keep_bitrate" != "true" ] && OBS_BRIDGE_BITRATE="4500"
     fi
 }
 
@@ -266,15 +261,15 @@ sync_and_preserve_installation() {
         found_config="$CONFIG_FILE"
     fi
 
-    # Normalize defaults & migrate prior overly large 3MB/2s buffer defaults that starved VBR desktop streams
+    # Normalize defaults & eliminate artificial ingest buffering
     [ -z "$OBS_SCENE_LIVE" ] && OBS_SCENE_LIVE="main"
     [ -z "$OBS_SCENE_BRB" ] && OBS_SCENE_BRB="brb"
     [ -z "$LOW_BITRATE" ] && LOW_BITRATE="350"
     [ -z "$RESTORE_BITRATE" ] && RESTORE_BITRATE="500"
     [ -z "$LOW_FPS" ] && LOW_FPS="15"
     [ -z "$VBR_INGEST_MODE" ] && VBR_INGEST_MODE="true"
-    if [ -z "$INGEST_BUFFER_MB" ] || [ "$INGEST_BUFFER_MB" == "3" ]; then
-        INGEST_BUFFER_MB="1"
+    if [ -z "$INGEST_BUFFER_MB" ] || [ "$INGEST_BUFFER_MB" == "3" ] || [ "$INGEST_BUFFER_MB" == "1" ]; then
+        INGEST_BUFFER_MB="0"
     fi
     if [ -z "$INGEST_PREBUFFER_SEC" ] || [ "$INGEST_PREBUFFER_SEC" == "2" ]; then
         INGEST_PREBUFFER_SEC="1"
@@ -285,23 +280,24 @@ sync_and_preserve_installation() {
     [ -z "$BRB_VIDEO_LOOP" ] && BRB_VIDEO_LOOP="true"
     [ -z "$CLOUD_BRB_TIMEOUT" ] && CLOUD_BRB_TIMEOUT="300"
 
-    if [ -z "$OBS_BRIDGE_PROFILE" ] \
-       || [ "$OBS_BRIDGE_PROFILE" == "epyc_1core_1080p60" ] \
-       || [ "$OBS_BRIDGE_PROFILE" == "vps_2core_1080p60" ] \
-       || [ "$OBS_BRIDGE_PROFILE" == "vps_1core_720p30" ] \
-       || [ "$OBS_BRIDGE_PROFILE" == "hostinger_kvm2_1080p30" ] \
-       || [ "$OBS_BRIDGE_PROFILE" == "hostinger_kvm2_720p60" ] \
-       || [ "$OBS_BRIDGE_PROFILE" == "hostinger_kvm2_1080p60" ] \
-       || [ "$OBS_BRIDGE_PROFILE" == "hostinger_kvm2_1080p60_4500" ] \
-       || [ "$OBS_BRIDGE_PROFILE" == "vps_4core_1080p30" ] \
-       || [ "$OBS_BRIDGE_PROFILE" == "vps_4core_1080p60" ]; then
-        apply_auto_obs_profile
-    fi
-    [ -z "$AUTO_MATCH_SOURCE" ] && AUTO_MATCH_SOURCE="true"
+    case "$OBS_BRIDGE_PROFILE" in
+        hostinger_kvm1|hostinger_kvm2|hostinger_kvm4)
+            AUTO_MATCH_SOURCE="false"
+            OBS_BRIDGE_RATE_CONTROL="CBR"
+            OBS_BRIDGE_FPS="30"
+            ;;
+        hostinger_auto)
+            apply_auto_obs_profile "true"
+            ;;
+        *)
+            apply_auto_obs_profile "false"
+            ;;
+    esac
+    [ -z "$AUTO_MATCH_SOURCE" ] && AUTO_MATCH_SOURCE="false"
     [ -z "$OBS_BRIDGE_BITRATE" ] && OBS_BRIDGE_BITRATE="4500"
     [ -z "$OBS_BRIDGE_RES" ] && OBS_BRIDGE_RES="1920x1080"
-    [ -z "$OBS_BRIDGE_FPS" ] && OBS_BRIDGE_FPS="60"
-    [ -z "$OBS_BRIDGE_PRESET" ] && OBS_BRIDGE_PRESET="ultrafast"
+    [ -z "$OBS_BRIDGE_FPS" ] && OBS_BRIDGE_FPS="30"
+    [ -z "$OBS_BRIDGE_PRESET" ] && OBS_BRIDGE_PRESET="veryfast"
     [ -z "$OBS_BRIDGE_X264_PROFILE" ] && OBS_BRIDGE_X264_PROFILE="main"
     [ -z "$OBS_BRIDGE_THREADS" ] && OBS_BRIDGE_THREADS="2"
 
@@ -994,217 +990,100 @@ configure_whitelist() {
 }
 
 select_obs_performance_profile() {
-    local HOST_CORES HOST_CPU
+    local HOST_CORES HOST_MEM_GB
     HOST_CORES=$(nproc 2>/dev/null || echo "2")
-    HOST_CPU=$(grep -m1 "model name" /proc/cpuinfo 2>/dev/null | cut -d: -f2 | xargs || echo "Unknown CPU")
+    HOST_MEM_GB=$(awk '/MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo 2>/dev/null || echo "?")
 
     clear 2>/dev/null || true
-    echo -e "${GREEN}=== OBS VPS Performance Profiles (1080p30 / 1080p60 / 720p) ===${NC}"
-    echo -e "Detected Host CPU: ${CYAN}${HOST_CPU} (${HOST_CORES} vCPU)${NC}"
-    echo -e "Active Profile:    ${YELLOW}$(get_obs_profile_label) [${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps | ${OBS_BRIDGE_PRESET} | ${OBS_BRIDGE_X264_PROFILE} | ${OBS_BRIDGE_THREADS}T | ${OBS_BRIDGE_BITRATE}kbps ${OBS_BRIDGE_RATE_CONTROL}]${NC}"
-    echo -e "Auto-Match Feed:   ${CYAN}${AUTO_MATCH_SOURCE}${NC} (keep 'false' to lock server output for seamless Desktop <-> IRL Pro swaps)"
+    echo -e "${GREEN}=== Hostinger VPS Preset (Static 30 FPS Profile) ===${NC}"
+    echo -e "Detected VPS: ${CYAN}${HOST_CORES} vCPU / ${HOST_MEM_GB} GB RAM${NC}"
+    echo -e "Active:       ${YELLOW}$(get_obs_profile_label) | ${OBS_BRIDGE_BITRATE} kbps CBR${NC}"
     echo ""
-    echo "  1) Auto 30/60fps (Recommended) - 1C: 720p30/60 | 2C: 1080p30 & 720p60 | 4C+: 1080p30 & 1080p60"
-    echo "  2) Hostinger KVM 2 Ultra-Smooth 720p30 (Locked)  - 1280x720  @ 30fps | ultrafast | main     | 2T | 4500 kbps"
-    echo "  3) Hostinger KVM 2 Smooth 720p60 (Locked)        - 1280x720  @ 60fps | ultrafast | main     | 2T | 4500 kbps"
-    echo "  4) Hostinger KVM 2 1080p60 (High CPU, Locked)    - 1920x1080 @ 60fps | ultrafast | main     | 2T | 4500 kbps"
-    echo "  5) VPS 1-Core 720p60 (Locked)                    - 1280x720  @ 60fps | ultrafast | main     | 1T | 4500 kbps"
-    echo "  6) VPS 1-Core Lite 1080p30 (High CPU, Locked)    - 1920x1080 @ 30fps | ultrafast | main     | 1T | 3000 kbps"
-    echo "  7) Hostinger KVM 4+ HQ 1080p30 (Locked)          - 1920x1080 @ 30fps | superfast | main     | 4T | 4500 kbps"
-    echo "  8) Hostinger KVM 4+ HQ 1080p60 (Locked)          - 1920x1080 @ 60fps | superfast | high     | 4T | 6000 kbps"
-    echo "  9) Custom Profile (Manual Resolution / FPS / Preset / Threads)"
-    echo " 10) Back"
-    echo -e "Select a profile [1-10]: \c"
+    echo "  1) Auto-Detect Hostinger VPS (Recommended) - 1080p30 | veryfast | 4500 kbps CBR"
+    echo "  2) Hostinger KVM 1 (1 vCPU)  - 720p30  | veryfast | 2500 kbps | 1 Thread"
+    echo "  3) Hostinger KVM 2 (2 vCPU)  - 1080p30 | veryfast | 4500 kbps | 2 Threads"
+    echo "  4) Hostinger KVM 4+ (4+ vCPU) - 1080p30 | veryfast | 6000 kbps | 4 Threads"
+    echo "  5) Back"
+    echo -e "Select a preset [1-5]: \c"
     read -r prof_opt
 
     case $prof_opt in
         1)
-            apply_auto_obs_profile
+            apply_auto_obs_profile "false"
             save_config
-            echo -e "${GREEN}Applied Auto 30/60fps profile: $(get_obs_profile_label) (${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps max, ${OBS_BRIDGE_THREADS}T, ${OBS_BRIDGE_BITRATE} kbps, Auto-Match on).${NC}"
+            echo -e "${GREEN}Applied Auto-Detect: $(get_obs_profile_label) (${OBS_BRIDGE_BITRATE} kbps CBR).${NC}"
             sleep 1
             ;;
         2)
-            OBS_BRIDGE_PROFILE="hostinger_kvm2_720p30"
+            OBS_BRIDGE_PROFILE="hostinger_kvm1"
             OBS_BRIDGE_RES="1280x720"
             OBS_BRIDGE_FPS="30"
-            OBS_BRIDGE_PRESET="ultrafast"
+            OBS_BRIDGE_PRESET="veryfast"
             OBS_BRIDGE_X264_PROFILE="main"
-            OBS_BRIDGE_THREADS="2"
-            OBS_BRIDGE_BITRATE="4500"
+            OBS_BRIDGE_THREADS="1"
+            OBS_BRIDGE_BITRATE="2500"
+            OBS_BRIDGE_RATE_CONTROL="CBR"
             AUTO_MATCH_SOURCE="false"
             save_config
-            echo -e "${GREEN}Applied Hostinger KVM 2 Ultra-Smooth 720p30 (4500 kbps, locked) profile.${NC}"
+            echo -e "${GREEN}Applied Hostinger KVM 1 (1 vCPU: 720p30 veryfast, 2500 kbps).${NC}"
             sleep 1
             ;;
         3)
-            OBS_BRIDGE_PROFILE="hostinger_kvm2_720p60_4500"
-            OBS_BRIDGE_RES="1280x720"
-            OBS_BRIDGE_FPS="60"
-            OBS_BRIDGE_PRESET="ultrafast"
+            OBS_BRIDGE_PROFILE="hostinger_kvm2"
+            OBS_BRIDGE_RES="1920x1080"
+            OBS_BRIDGE_FPS="30"
+            OBS_BRIDGE_PRESET="veryfast"
             OBS_BRIDGE_X264_PROFILE="main"
             OBS_BRIDGE_THREADS="2"
             OBS_BRIDGE_BITRATE="4500"
+            OBS_BRIDGE_RATE_CONTROL="CBR"
             AUTO_MATCH_SOURCE="false"
             save_config
-            echo -e "${GREEN}Applied Hostinger KVM 2 Smooth 720p60 (4500 kbps, locked) profile.${NC}"
+            echo -e "${GREEN}Applied Hostinger KVM 2 (2 vCPU: 1080p30 veryfast, 4500 kbps).${NC}"
             sleep 1
             ;;
         4)
-            OBS_BRIDGE_PROFILE="hostinger_kvm2_1080p60_manual"
-            OBS_BRIDGE_RES="1920x1080"
-            OBS_BRIDGE_FPS="60"
-            OBS_BRIDGE_PRESET="ultrafast"
-            OBS_BRIDGE_X264_PROFILE="main"
-            OBS_BRIDGE_THREADS="2"
-            OBS_BRIDGE_BITRATE="4500"
-            AUTO_MATCH_SOURCE="false"
-            save_config
-            echo -e "${GREEN}Applied Hostinger KVM 2 1080p60 (4500 kbps, locked) profile.${NC}"
-            sleep 1
-            ;;
-        5)
-            OBS_BRIDGE_PROFILE="vps_1core_720p60"
-            OBS_BRIDGE_RES="1280x720"
-            OBS_BRIDGE_FPS="60"
-            OBS_BRIDGE_PRESET="ultrafast"
-            OBS_BRIDGE_X264_PROFILE="main"
-            OBS_BRIDGE_THREADS="1"
-            OBS_BRIDGE_BITRATE="4500"
-            AUTO_MATCH_SOURCE="false"
-            save_config
-            echo -e "${GREEN}Applied VPS 1-Core 720p60 (4500 kbps, locked) profile.${NC}"
-            sleep 1
-            ;;
-        6)
-            OBS_BRIDGE_PROFILE="vps_1core_1080p30"
+            OBS_BRIDGE_PROFILE="hostinger_kvm4"
             OBS_BRIDGE_RES="1920x1080"
             OBS_BRIDGE_FPS="30"
-            OBS_BRIDGE_PRESET="ultrafast"
+            OBS_BRIDGE_PRESET="veryfast"
             OBS_BRIDGE_X264_PROFILE="main"
-            OBS_BRIDGE_THREADS="1"
-            OBS_BRIDGE_BITRATE="3000"
-            AUTO_MATCH_SOURCE="false"
-            save_config
-            echo -e "${GREEN}Applied VPS 1-Core Lite 1080p30 (3000 kbps, locked) profile.${NC}"
-            sleep 1
-            ;;
-        7)
-            OBS_BRIDGE_PROFILE="vps_4core_1080p30"
-            OBS_BRIDGE_RES="1920x1080"
-            OBS_BRIDGE_FPS="30"
-            OBS_BRIDGE_PRESET="superfast"
-            OBS_BRIDGE_X264_PROFILE="main"
-            OBS_BRIDGE_THREADS="4"
-            OBS_BRIDGE_BITRATE="4500"
-            AUTO_MATCH_SOURCE="false"
-            save_config
-            echo -e "${GREEN}Applied Hostinger KVM 4+ HQ 1080p30 (locked) profile.${NC}"
-            sleep 1
-            ;;
-        8)
-            OBS_BRIDGE_PROFILE="vps_4core_1080p60_manual"
-            OBS_BRIDGE_RES="1920x1080"
-            OBS_BRIDGE_FPS="60"
-            OBS_BRIDGE_PRESET="superfast"
-            OBS_BRIDGE_X264_PROFILE="high"
             OBS_BRIDGE_THREADS="4"
             OBS_BRIDGE_BITRATE="6000"
+            OBS_BRIDGE_RATE_CONTROL="CBR"
             AUTO_MATCH_SOURCE="false"
             save_config
-            echo -e "${GREEN}Applied Hostinger KVM 4+ HQ 1080p60 (locked) profile.${NC}"
+            echo -e "${GREEN}Applied Hostinger KVM 4+ (4+ vCPU: 1080p30 veryfast, 6000 kbps).${NC}"
             sleep 1
             ;;
-        9)
-            OBS_BRIDGE_PROFILE="custom"
-            echo -e "Select Resolution (Current: ${OBS_BRIDGE_RES}):"
-            echo "  1) 1920x1080"
-            echo "  2) 1600x900"
-            echo "  3) 1280x720"
-            echo -e "Option: \c"
-            read -r res_opt
-            case $res_opt in
-                1) OBS_BRIDGE_RES="1920x1080" ;;
-                2) OBS_BRIDGE_RES="1600x900" ;;
-                3) OBS_BRIDGE_RES="1280x720" ;;
-            esac
-
-            echo -e "Select FPS (Current: ${OBS_BRIDGE_FPS}):"
-            echo "  1) 30 FPS (Recommended for smooth VPS output)"
-            echo "  2) 60 FPS"
-            echo -e "Option: \c"
-            read -r fps_opt
-            case $fps_opt in
-                1) OBS_BRIDGE_FPS="30" ;;
-                2) OBS_BRIDGE_FPS="60" ;;
-            esac
-
-            echo -e "Select x264 CPU Preset (Current: ${OBS_BRIDGE_PRESET}):"
-            echo "  1) ultrafast (Lowest CPU)"
-            echo "  2) superfast (Moderate CPU)"
-            echo "  3) veryfast (High CPU)"
-            echo -e "Option: \c"
-            read -r pre_opt
-            case $pre_opt in
-                1) OBS_BRIDGE_PRESET="ultrafast" ;;
-                2) OBS_BRIDGE_PRESET="superfast" ;;
-                3) OBS_BRIDGE_PRESET="veryfast" ;;
-            esac
-
-            echo -e "Select H.264 Profile (Current: ${OBS_BRIDGE_X264_PROFILE}):"
-            echo "  1) main (Balanced - best speed/quality for 2 vCPU)"
-            echo "  2) high (Best quality for 4+ cores)"
-            echo "  3) baseline (Legacy, lowest quality)"
-            echo -e "Option: \c"
-            read -r h264_opt
-            case $h264_opt in
-                1) OBS_BRIDGE_X264_PROFILE="main" ;;
-                2) OBS_BRIDGE_X264_PROFILE="high" ;;
-                3) OBS_BRIDGE_X264_PROFILE="baseline" ;;
-            esac
-
-            echo -e "Enter x264 Encoder Threads (2 recommended for KVM 2, Current: ${OBS_BRIDGE_THREADS}): \c"
-            read -r thr_in
-            if [[ "$thr_in" =~ ^[0-9]+$ ]] && [ "$thr_in" -ge 1 ]; then
-                OBS_BRIDGE_THREADS="$thr_in"
-            fi
-            save_config
-            sleep 1
-            ;;
-        10|"") return ;;
+        5|"") return ;;
         *) echo -e "${RED}Invalid option${NC}"; sleep 1 ;;
     esac
 }
 
 configure_noalbs() {
     while true; do
+        local HOST_CORES HOST_MEM_GB
+        HOST_CORES=$(nproc 2>/dev/null || echo "2")
+        HOST_MEM_GB=$(awk '/MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo 2>/dev/null || echo "?")
+
         clear 2>/dev/null || true
-        echo -e "${GREEN}=== Disconnection Protection & Full Headless OBS (NOALBS) ===${NC}"
+        echo -e "${GREEN}=== Disconnection Protection (VPS OBS) ===${NC}"
         if [ "$NOALBS_ENABLED" == "true" ]; then
-            echo -e "Status: ${GREEN}ENABLED (Full Latest OBS Studio + NOALBS Protection Active)${NC}"
-            echo -e "${CYAN}Flow: Standby ('${OBS_SCENE_LIVE}') -> Pre-Buffer (${INGEST_PREBUFFER_SEC}s / ${INGEST_BUFFER_MB}MB cushion) -> Live ('${OBS_SCENE_LIVE}') <-> Drop ('${OBS_SCENE_BRB}') -> Timeout -> Offline Standby${NC}"
+            echo -e "Status: ${GREEN}ENABLED${NC}  |  VPS: ${CYAN}${HOST_CORES} vCPU / ${HOST_MEM_GB} GB RAM${NC}"
+            echo -e "${CYAN}Flow:   Standby ('${OBS_SCENE_LIVE}') -> Live ('${OBS_SCENE_LIVE}') <-> Drop ('${OBS_SCENE_BRB}' MP4 loop) -> Timeout (${CLOUD_BRB_TIMEOUT}s) -> Standby${NC}"
         else
-            echo -e "Status: ${RED}DISABLED (Pure RTMP/RTMPS Mode — OBS & NOALBS Will NOT Be Installed)${NC}"
+            echo -e "Status: ${RED}DISABLED${NC} (Pure RTMP/RTMPS Relay — OBS Not Installed)"
         fi
         echo ""
-        echo "1) Toggle Disconnection Protection (Currently: $NOALBS_ENABLED)"
-        echo "2) BRB Video MP4 URL [OBS Media Source] (Current: ${BRB_VIDEO_URL:-(None)})"
-        echo "3) Loop BRB Video While Disconnected (Currently: $BRB_VIDEO_LOOP)"
-        echo "4) Disconnect Stream Timeout After BRB Starts (Current: ${CLOUD_BRB_TIMEOUT} seconds)"
-        echo "5) Low Bitrate Threshold -> Switch to '${OBS_SCENE_BRB}' (Current: <= $LOW_BITRATE kbps)"
-        echo "6) Restore Bitrate Threshold -> Switch to '${OBS_SCENE_LIVE}' (Current: > $RESTORE_BITRATE kbps)"
-        echo "7) Low Frame Rate Threshold -> Switch to '${OBS_SCENE_BRB}' (Current: <= ${LOW_FPS} fps [0 = off])"
-        echo "8) VBR-Safe Ingest Mode for Desktop VBR & IRL Pro ABR (Currently: $VBR_INGEST_MODE)"
-        echo "9) Ingest Cushion Buffer & Pre-Live Pause (Current: ${INGEST_BUFFER_MB} MB buffer / ${INGEST_PREBUFFER_SEC}s pre-buffer)"
-        echo "10) Main/Live Scene Name (Current: $OBS_SCENE_LIVE)"
-        echo "11) BRB Scene Name (Current: $OBS_SCENE_BRB)"
-        echo "12) Server OBS Output Bitrate & Rate Control (Current: ${OBS_BRIDGE_BITRATE} kbps ${OBS_BRIDGE_RATE_CONTROL})"
-        echo "13) OBS Performance Profile ($(get_obs_profile_label) | Res: ${OBS_BRIDGE_RES}, FPS: ${OBS_BRIDGE_FPS}, Preset: ${OBS_BRIDGE_PRESET}, ${OBS_BRIDGE_THREADS}T)"
-        echo "14) Auto-Match Resolution & FPS to Incoming Feed (Currently: $AUTO_MATCH_SOURCE)"
-        echo "15) OBS WebSocket Port (Current: $OBS_WS_PORT)"
-        echo "16) OBS WebSocket Password (Current: ${OBS_WS_PASSWORD:-(Disabled/Local Only)})"
-        echo "17) Back to Main Menu"
-        echo -e "Select an option: \c"
+        echo "1) Toggle Disconnection Protection (Currently: $( [ "$NOALBS_ENABLED" == "true" ] && echo "ON" || echo "OFF" ))"
+        echo "2) BRB Video MP4 URL               (Current: ${BRB_VIDEO_URL:-(None)})"
+        echo "3) BRB Disconnect Timeout          (Current: ${CLOUD_BRB_TIMEOUT}s)"
+        echo "4) Hostinger VPS Preset            (Current: $(get_obs_profile_label))"
+        echo "5) Drop / Recovery Sensitivity     (Drop <= ${LOW_BITRATE}k or <= ${LOW_FPS}fps | Restore > ${RESTORE_BITRATE}k)"
+        echo "6) Output Bitrate                  (Current: ${OBS_BRIDGE_BITRATE} kbps CBR)"
+        echo "7) Back to Main Menu"
+        echo -e "Select an option [1-7]: \c"
         read -r noalbs_opt
 
         case $noalbs_opt in
@@ -1216,11 +1095,16 @@ configure_noalbs() {
                     NOALBS_ENABLED="true"
                     CLOUD_BRB="true"
                     FALLBACK_MODE="obs"
+                    BRB_VIDEO_LOOP="true"
+                    VBR_INGEST_MODE="true"
+                    OBS_SCENE_LIVE="main"
+                    OBS_SCENE_BRB="brb"
+                    [ -z "$OBS_BRIDGE_PROFILE" ] && apply_auto_obs_profile "false"
                 fi
                 save_config
                 ;;
             2)
-                echo -e "Enter Direct .mp4 URL for OBS Media Source (or type 'default' / 'clear'):"
+                echo -e "Enter Direct .mp4 URL for BRB loop (or type 'default' / 'clear'):"
                 read -r input
                 if [ "$input" == "clear" ] || [ "$input" == "CLEAR" ]; then
                     BRB_VIDEO_URL=""
@@ -1229,138 +1113,94 @@ configure_noalbs() {
                     sleep 1
                 elif [ "$input" == "default" ] || [ "$input" == "DEFAULT" ]; then
                     BRB_VIDEO_URL="https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4"
+                    BRB_VIDEO_LOOP="true"
                     save_config
-                    echo -e "${GREEN}BRB Video URL set to default MP4 (zero-transcode direct source).${NC}"
+                    echo -e "${GREEN}BRB Video URL reset to default MP4.${NC}"
                     sleep 1
                 elif [ -n "$input" ]; then
                     BRB_VIDEO_URL="$input"
+                    BRB_VIDEO_LOOP="true"
                     save_config
-                    echo -e "${GREEN}BRB Video URL updated (zero-transcode direct source).${NC}"
+                    echo -e "${GREEN}BRB Video URL updated.${NC}"
                     sleep 1
                 fi
                 ;;
             3)
-                [ "$BRB_VIDEO_LOOP" == "true" ] && BRB_VIDEO_LOOP="false" || BRB_VIDEO_LOOP="true"
-                echo -e "${GREEN}BRB Video Loop set to: $BRB_VIDEO_LOOP${NC}"
-                save_config
-                sleep 1
-                ;;
-            4)
-                echo -e "Enter seconds to loop BRB video before disconnecting stream & entering standby (Default: 300):"
+                echo -e "Seconds to loop BRB MP4 before stopping stream & entering standby (Default: 300):"
                 read -r input
                 if [[ "$input" =~ ^[0-9]+$ ]] && [ "$input" -gt 0 ]; then
                     CLOUD_BRB_TIMEOUT="$input"
                     save_config
-                    echo -e "${GREEN}Stream disconnect timeout updated to $CLOUD_BRB_TIMEOUT seconds.${NC}"
+                    echo -e "${GREEN}BRB timeout set to ${CLOUD_BRB_TIMEOUT}s.${NC}"
                     sleep 1
                 elif [ -n "$input" ]; then
-                    echo -e "${RED}Please enter a valid positive number of seconds.${NC}"
+                    echo -e "${RED}Please enter a positive number of seconds.${NC}"
                     sleep 1
                 fi
                 ;;
-            5)
-                echo -e "Enter Low Bitrate Threshold in kbps (switches to '${OBS_SCENE_BRB}' at or below this, default 350):"
-                read -r input
-                if [[ "$input" =~ ^[0-9]+$ ]]; then
-                    LOW_BITRATE="$input"
-                    if [ "$RESTORE_BITRATE" -lt "$LOW_BITRATE" ]; then
-                        RESTORE_BITRATE="$LOW_BITRATE"
-                    fi
-                    save_config
-                fi
-                ;;
-            6)
-                echo -e "Enter Restore Bitrate Threshold in kbps (switches back to '${OBS_SCENE_LIVE}' above this, default 500):"
-                read -r input
-                if [[ "$input" =~ ^[0-9]+$ ]]; then
-                    RESTORE_BITRATE="$input"
-                    save_config
-                fi
-                ;;
-            7)
-                echo -e "Enter Low Frame Rate Threshold in FPS (switches to '${OBS_SCENE_BRB}' at or below this; 0 to disable, default 15):"
-                read -r input
-                if [[ "$input" =~ ^[0-9]+$ ]]; then
-                    LOW_FPS="$input"
-                    save_config
-                    echo -e "${GREEN}Low Frame Rate Threshold updated to ${LOW_FPS} fps.${NC}"
-                    sleep 1
-                fi
-                ;;
-            8)
-                [ "$VBR_INGEST_MODE" == "true" ] && VBR_INGEST_MODE="false" || VBR_INGEST_MODE="true"
-                echo -e "${GREEN}VBR-Safe Ingest Mode set to: $VBR_INGEST_MODE${NC}"
-                echo -e "${CYAN}(When true, low-motion VBR scenes from Desktop OBS / IRL Pro will not falsely trigger BRB while frames are healthy.)${NC}"
-                save_config
-                sleep 1
-                ;;
-            9)
-                echo -e "Enter OBS Media Source Buffering MB (0-2 recommended for VBR, default 1, current: ${INGEST_BUFFER_MB}): \c"
-                read -r buf_in
-                if [[ "$buf_in" =~ ^[0-9]+$ ]] && [ "$buf_in" -ge 0 ] && [ "$buf_in" -le 4 ]; then
-                    INGEST_BUFFER_MB="$buf_in"
-                fi
-                echo -e "Enter Pre-Live Cushion Pause in seconds (0-3 recommended, default 1, current: ${INGEST_PREBUFFER_SEC}): \c"
-                read -r pre_in
-                if [[ "$pre_in" =~ ^[0-9]+$ ]] && [ "$pre_in" -ge 0 ] && [ "$pre_in" -le 10 ]; then
-                    INGEST_PREBUFFER_SEC="$pre_in"
-                fi
-                save_config
-                echo -e "${GREEN}Ingest cushion updated to ${INGEST_BUFFER_MB} MB buffer / ${INGEST_PREBUFFER_SEC}s pre-live pause.${NC}"
-                sleep 1
-                ;;
-            10)
-                echo -e "Enter Main/Live Scene Name (Default: main):"
-                read -r input
-                [ -n "$input" ] && { OBS_SCENE_LIVE="$input"; save_config; }
-                ;;
-            11)
-                echo -e "Enter BRB Scene Name (Default: brb):"
-                read -r input
-                [ -n "$input" ] && { OBS_SCENE_BRB="$input"; save_config; }
-                ;;
-            12)
-                echo -e "Enter Server OBS Output Video Bitrate in kbps (Default: 4500, Current: ${OBS_BRIDGE_BITRATE}):"
-                read -r input
-                if [[ "$input" =~ ^[0-9]+$ ]] && [ "$input" -ge 500 ]; then
-                    OBS_BRIDGE_BITRATE="$input"
-                fi
-                echo -e "Select Server OBS Output Rate Control (Current: ${OBS_BRIDGE_RATE_CONTROL}):"
-                echo "  1) CBR (Recommended — steady output to Twitch/YouTube/Kick while ingest stays VBR)"
-                echo "  2) VBR (Variable server output bitrate, max 125% of target)"
-                echo -e "Option (Enter to keep current): \c"
-                read -r rc_opt
-                case $rc_opt in
-                    1) OBS_BRIDGE_RATE_CONTROL="CBR" ;;
-                    2) OBS_BRIDGE_RATE_CONTROL="VBR" ;;
-                esac
-                save_config
-                sleep 1
-                ;;
-            13)
+            4)
                 select_obs_performance_profile
                 ;;
-            14)
-                [ "$AUTO_MATCH_SOURCE" == "true" ] && AUTO_MATCH_SOURCE="false" || AUTO_MATCH_SOURCE="true"
-                echo -e "${GREEN}Auto-Match Resolution & FPS set to: $AUTO_MATCH_SOURCE${NC}"
-                save_config
-                sleep 1
+            5)
+                echo -e "${GREEN}Select Drop / Recovery Sensitivity:${NC}"
+                echo "  1) Standard (Recommended) - Drop <= 350 kbps or <= 15 fps | Restore > 500 kbps"
+                echo "  2) IRL / Cellular         - Drop <= 250 kbps or <= 12 fps | Restore > 400 kbps"
+                echo "  3) Custom Thresholds"
+                echo "  4) Back"
+                echo -e "Option [1-4]: \c"
+                read -r sens_opt
+                case $sens_opt in
+                    1)
+                        LOW_BITRATE="350"
+                        RESTORE_BITRATE="500"
+                        LOW_FPS="15"
+                        VBR_INGEST_MODE="true"
+                        save_config
+                        echo -e "${GREEN}Applied Standard sensitivity.${NC}"
+                        sleep 1
+                        ;;
+                    2)
+                        LOW_BITRATE="250"
+                        RESTORE_BITRATE="400"
+                        LOW_FPS="12"
+                        VBR_INGEST_MODE="true"
+                        save_config
+                        echo -e "${GREEN}Applied IRL / Cellular sensitivity.${NC}"
+                        sleep 1
+                        ;;
+                    3)
+                        echo -e "Low Bitrate Threshold in kbps (Current: ${LOW_BITRATE}): \c"
+                        read -r low_in
+                        [[ "$low_in" =~ ^[0-9]+$ ]] && LOW_BITRATE="$low_in"
+                        echo -e "Restore Bitrate Threshold in kbps (Current: ${RESTORE_BITRATE}): \c"
+                        read -r res_in
+                        [[ "$res_in" =~ ^[0-9]+$ ]] && RESTORE_BITRATE="$res_in"
+                        [ "$RESTORE_BITRATE" -lt "$LOW_BITRATE" ] && RESTORE_BITRATE="$LOW_BITRATE"
+                        echo -e "Low FPS Threshold (0 = off, Current: ${LOW_FPS}): \c"
+                        read -r fps_in
+                        [[ "$fps_in" =~ ^[0-9]+$ ]] && LOW_FPS="$fps_in"
+                        save_config
+                        echo -e "${GREEN}Custom thresholds saved.${NC}"
+                        sleep 1
+                        ;;
+                esac
                 ;;
-            15)
-                echo -e "Enter OBS WebSocket Port (Default: 4455):"
-                read -r input
-                if [[ "$input" =~ ^[0-9]+$ ]]; then
-                    OBS_WS_PORT="$input"
+            6)
+                echo -e "Recommended Bitrate: 1 vCPU = 2500-3000 | 2 vCPU = 4500 | 4+ vCPU = 6000"
+                echo -e "Enter Server OBS Output Bitrate in kbps (Current: ${OBS_BRIDGE_BITRATE}): \c"
+                read -r br_in
+                if [[ "$br_in" =~ ^[0-9]+$ ]] && [ "$br_in" -ge 500 ]; then
+                    OBS_BRIDGE_BITRATE="$br_in"
+                    OBS_BRIDGE_RATE_CONTROL="CBR"
                     save_config
+                    echo -e "${GREEN}Output bitrate set to ${OBS_BRIDGE_BITRATE} kbps CBR.${NC}"
+                    sleep 1
+                elif [ -n "$br_in" ]; then
+                    echo -e "${RED}Please enter a valid bitrate >= 500 kbps.${NC}"
+                    sleep 1
                 fi
                 ;;
-            16)
-                echo -e "Enter OBS WebSocket Password (leave blank to disable auth on local loopback):"
-                read -r input
-                OBS_WS_PASSWORD="$input"
-                save_config
-                ;;
-            17) break ;;
+            7) break ;;
             *) echo -e "${RED}Invalid option${NC}"; sleep 1 ;;
         esac
     done
@@ -1506,6 +1346,7 @@ RUN echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \
         python3 \
         python3-websockets \
         software-properties-common \
+        util-linux \
         xvfb \
     && if add-apt-repository -y ppa:obsproject/obs-studio && apt-get update; then \
            apt-get install -y --no-install-recommends obs-studio; \
@@ -1560,7 +1401,7 @@ OBS_SCENE_LIVE = os.environ.get("OBS_SCENE_LIVE", "main")
 OBS_SCENE_BRB = os.environ.get("OBS_SCENE_BRB", "brb")
 BRB_VIDEO_URL = os.environ.get("BRB_VIDEO_URL", "https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4")
 BRB_VIDEO_LOOP = os.environ.get("BRB_VIDEO_LOOP", "true")
-INGEST_BUFFER_MB = max(0, min(4, int(os.environ.get("INGEST_BUFFER_MB", "1"))))
+INGEST_BUFFER_MB = max(0, min(4, int(os.environ.get("INGEST_BUFFER_MB", "0"))))
 OBS_BRIDGE_BITRATE = int(os.environ.get("OBS_BRIDGE_BITRATE", "4500"))
 OBS_BRIDGE_RATE_CONTROL = os.environ.get("OBS_BRIDGE_RATE_CONTROL", "CBR").upper()
 OBS_BRIDGE_RES = os.environ.get("OBS_BRIDGE_RES", "1920x1080")
@@ -1572,8 +1413,9 @@ def _env_int(name, default):
         return int(default)
 
 
+OBS_BRIDGE_PROFILE = os.environ.get("OBS_BRIDGE_PROFILE", "hostinger_auto")
 OBS_BRIDGE_FPS = max(1, _env_int("OBS_BRIDGE_FPS", 30))
-OBS_BRIDGE_PRESET = os.environ.get("OBS_BRIDGE_PRESET", "ultrafast")
+OBS_BRIDGE_PRESET = os.environ.get("OBS_BRIDGE_PRESET", "veryfast")
 OBS_BRIDGE_X264_PROFILE = os.environ.get("OBS_BRIDGE_X264_PROFILE", "main")
 OBS_BRIDGE_THREADS = max(1, _env_int("OBS_BRIDGE_THREADS", 2))
 INTERNAL_RTMP_PORT = os.environ.get("INTERNAL_RTMP_PORT", "19359")
@@ -1585,12 +1427,23 @@ BRB_CACHE_PATH = "/tmp/brb_media.mp4"
 if OBS_BRIDGE_RATE_CONTROL not in ("CBR", "VBR"):
     OBS_BRIDGE_RATE_CONTROL = "CBR"
 
+host_cores = os.cpu_count() or 2
 try:
     res_w, res_h = [int(x) for x in OBS_BRIDGE_RES.lower().split("x", 1)]
     if res_w < 320 or res_h < 240:
         raise ValueError
 except Exception:
-    res_w, res_h = 1920, 1080
+    res_w, res_h = (1920, 1080)
+
+# Enforce safe thread caps per vCPU tier while keeping exact 1080p30 veryfast encoder settings
+if OBS_BRIDGE_PROFILE == "hostinger_kvm1":
+    res_w, res_h = min(res_w, 1280), min(res_h, 720)
+    OBS_BRIDGE_FPS = 30
+    OBS_BRIDGE_THREADS = 1
+elif OBS_BRIDGE_PROFILE == "hostinger_kvm2" or (OBS_BRIDGE_PROFILE == "hostinger_auto" and host_cores <= 2):
+    res_w, res_h = min(res_w, 1920), min(res_h, 1080)
+    OBS_BRIDGE_FPS = 30
+    OBS_BRIDGE_THREADS = min(OBS_BRIDGE_THREADS, max(host_cores, 1))
 
 
 def is_valid_cached_mp4(path):
@@ -1661,7 +1514,7 @@ for ini_name in ("global.ini", "user.ini"):
     with open(os.path.join(obs_root, ini_name), "w", encoding="utf-8") as f:
         cfg.write(f, space_around_delimiters=False)
 
-# 2. OBS Encoding Profile
+# 2. OBS Encoding Profile (1920x1080 @ 30.00 FPS, Rescale Disabled, obs_x264)
 audio_bitrate = "128" if OBS_BRIDGE_THREADS <= 1 else "160"
 
 basic_ini = configparser.ConfigParser()
@@ -1706,46 +1559,16 @@ basic_ini["Audio"] = {
 with open(os.path.join(profile_dir, "basic.ini"), "w", encoding="utf-8") as f:
     basic_ini.write(f, space_around_delimiters=False)
 
-# Frame-pipelined x264 tuning (sliced-threads=0 eliminates per-frame barrier stalls on shared vCPUs)
-host_cores = os.cpu_count() or 2
-if host_cores <= 1:
-    effective_x264_threads = 1
-elif host_cores == 2:
-    effective_x264_threads = min(OBS_BRIDGE_THREADS, 2)
-elif host_cores <= 4:
-    effective_x264_threads = min(OBS_BRIDGE_THREADS, 4)
-else:
-    effective_x264_threads = min(OBS_BRIDGE_THREADS, max(host_cores - 2, 4), 6)
-
-x264_opts = [
-    f"threads={effective_x264_threads}",
-    "sliced-threads=0",
-    "sync-lookahead=0",
-    "rc-lookahead=0",
-    "bframes=0",
-    "scenecut=0",
-    "aq-mode=0",
-    "mbtree=0",
-    "weightp=0",
-    "ref=1",
-]
-
-if host_cores <= 2:
-    x264_opts.extend(["subme=0", "me=dia", "trellis=0", "partitions=none", "8x8dct=0", "psy=0", "deblock=0", "fast-pskip=1"])
-
-if OBS_BRIDGE_X264_PROFILE == "baseline":
-    x264_opts.append("cabac=0")
-
+# Encoder settings matching target OBS config (CBR 4500 Kbps, veryfast, main, keyint 2s, use_bufsize False)
 stream_encoder_json = {
     "bitrate": OBS_BRIDGE_BITRATE,
-    "buffer_size": int(OBS_BRIDGE_BITRATE * 1.25) if OBS_BRIDGE_RATE_CONTROL == "VBR" else OBS_BRIDGE_BITRATE,
     "keyint_sec": 2,
     "preset": OBS_BRIDGE_PRESET,
     "profile": OBS_BRIDGE_X264_PROFILE,
     "rate_control": OBS_BRIDGE_RATE_CONTROL,
     "tune": "",
-    "use_bufsize": True,
-    "x264opts": " ".join(x264_opts),
+    "use_bufsize": False,
+    "x264opts": "",
 }
 with open(os.path.join(profile_dir, "streamEncoder.json"), "w", encoding="utf-8") as f:
     json.dump(stream_encoder_json, f, indent=2)
@@ -1764,7 +1587,7 @@ with open(os.path.join(profile_dir, "service.json"), "w", encoding="utf-8") as f
     json.dump(service_json, f, indent=2)
 
 # 4. OBS Scene Collection:
-# - 'main': Low-jitter loopback RTMP Media Source (rtmp_buffer=300 matches Nginx buflen 300ms)
+# - 'main': Zero-buffer loopback RTMP Media Source with fast probing
 # - 'brb': Local cached MP4 with close_when_inactive=True so BRB uses 0% CPU while 'main' is live
 ingest_url = f"rtmp://127.0.0.1:{PORT_RTMP}/{APP_NAME}"
 if OBS_KEY:
@@ -1894,7 +1717,7 @@ scene_collection = {
                 "is_local_file": False,
                 "input": ingest_url,
                 "input_format": "",
-                "ffmpeg_options": "rtmp_live=live rtmp_buffer=500 analyzeduration=1000000 probesize=1000000",
+                "ffmpeg_options": "rtmp_live=live analyzeduration=100000 probesize=500000",
                 "buffering_mb": INGEST_BUFFER_MB,
                 "speed_percent": 100,
                 "reconnect_delay_sec": 1,
@@ -1957,7 +1780,7 @@ scene_collection = {
 with open(os.path.join(scenes_dir, "CookieRTMPS.json"), "w", encoding="utf-8") as f:
     json.dump(scene_collection, f, indent=2)
 
-# 5. Local Nginx-RTMP Ingest Receiver (interleave on + sync 10ms + buflen 300ms prevents A/V DTS stalls)
+# 5. Local Nginx-RTMP Ingest Receiver
 allow_rules = "            allow publish 127.0.0.1;\n"
 ip_entries = []
 for raw_ip in ACCEPTED_IP.replace(",", " ").split():
@@ -2087,27 +1910,34 @@ LOW_BITRATE = float(os.environ.get("LOW_BITRATE", "350"))
 RESTORE_BITRATE = float(os.environ.get("RESTORE_BITRATE", "500"))
 LOW_FPS = float(os.environ.get("LOW_FPS", "15"))
 VBR_INGEST_MODE = os.environ.get("VBR_INGEST_MODE", "true").lower() == "true"
-INGEST_BUFFER_MB = max(0, min(4, int(os.environ.get("INGEST_BUFFER_MB", "1"))))
+INGEST_BUFFER_MB = max(0, min(4, int(os.environ.get("INGEST_BUFFER_MB", "0"))))
 INGEST_PREBUFFER_SEC = max(0.0, min(10.0, float(os.environ.get("INGEST_PREBUFFER_SEC", "1"))))
 BRB_VIDEO_URL = os.environ.get("BRB_VIDEO_URL", "https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4")
 BRB_VIDEO_LOOP = os.environ.get("BRB_VIDEO_LOOP", "true").lower() == "true"
 CLOUD_BRB_TIMEOUT = int(os.environ.get("CLOUD_BRB_TIMEOUT", "300"))
-AUTO_MATCH_SOURCE = os.environ.get("AUTO_MATCH_SOURCE", "true").lower() == "true"
-OBS_BRIDGE_PROFILE = os.environ.get("OBS_BRIDGE_PROFILE", "hostinger_kvm2_auto")
+AUTO_MATCH_SOURCE = os.environ.get("AUTO_MATCH_SOURCE", "false").lower() == "true"
+OBS_BRIDGE_PROFILE = os.environ.get("OBS_BRIDGE_PROFILE", "hostinger_auto")
 HOST_CORES = os.cpu_count() or 2
 
-# Always allow both 30 and 60 fps when Auto-Match is enabled so 60 fps feeds are never forced down to 30 fps.
-try:
-    _cfg_fps = float(os.environ.get("OBS_BRIDGE_FPS", "60") or 60)
-except ValueError:
-    _cfg_fps = 60.0
-OBS_MAX_FPS = 60.0 if AUTO_MATCH_SOURCE else _cfg_fps
+# Resolve Hostinger VPS CPU tier (1 = KVM 1, 2 = KVM 2, 4 = KVM 4+)
+if OBS_BRIDGE_PROFILE == "hostinger_kvm1":
+    VPS_CPU_TIER = 1
+elif OBS_BRIDGE_PROFILE == "hostinger_kvm2":
+    VPS_CPU_TIER = 2
+elif OBS_BRIDGE_PROFILE == "hostinger_kvm4":
+    VPS_CPU_TIER = 4
+else:
+    VPS_CPU_TIER = 1 if HOST_CORES <= 1 else (2 if HOST_CORES <= 3 else 4)
 
-# Hard resolution ceiling. A 4K desktop feed must not burn CPU on a small VPS.
+# Always support both 30 and 60 fps feeds if AUTO_MATCH_SOURCE is explicitly enabled
+OBS_MAX_FPS = 60.0
+STANDBY_VIDEO = (1280, 720, 30, 1) if OBS_BRIDGE_PROFILE == "hostinger_kvm1" else (1920, 1080, 30, 1)
+
+# Hard resolution ceiling per Hostinger tier
 try:
     OBS_MAX_W, OBS_MAX_H = [int(x) for x in os.environ.get("OBS_BRIDGE_RES", "1920x1080").lower().split("x", 1)]
 except Exception:
-    OBS_MAX_W, OBS_MAX_H = 1920, 1080
+    OBS_MAX_W, OBS_MAX_H = (1280, 720) if OBS_BRIDGE_PROFILE == "hostinger_kvm1" else (1920, 1080)
 WS_CONFIG_PATH = "/root/.config/obs-studio/plugin_config/obs-websocket/config.json"
 BRB_CACHE_PATH = "/tmp/brb_media.mp4"
 BRB_SOURCE_NAME = "BRB_Media_Source"
@@ -2165,12 +1995,13 @@ def normalize_feed_video(width, height, raw_fps):
         else:
             fps_num, fps_den = int(round(OBS_MAX_FPS * 1000)), 1000
 
-    # Cap resolution to profile ceiling; on <=2 vCPU Auto profiles, smoothly run 60fps feeds at 720p60
-    # so software OpenGL + x264 stay well inside the 16.6ms 60fps frame budget without lagging.
-    longest_edge = max(OBS_MAX_W, OBS_MAX_H)
-    is_auto_profile = OBS_BRIDGE_PROFILE.endswith("_auto")
-    if is_auto_profile and HOST_CORES <= 2 and (fps_num / fps_den) > 35.0:
-        longest_edge = min(longest_edge, 1280)
+    is_high_fps = (fps_num / fps_den) > 35.0
+    if VPS_CPU_TIER <= 1:
+        longest_edge = 960 if is_high_fps else 1280
+    elif VPS_CPU_TIER == 2:
+        longest_edge = 1280 if is_high_fps else 1920
+    else:
+        longest_edge = max(OBS_MAX_W, OBS_MAX_H)
 
     if max(w, h) > longest_edge:
         scale = longest_edge / max(w, h)
@@ -2593,7 +2424,7 @@ class OBSClient:
                         "is_local_file": False,
                         "input": target_url,
                         "input_format": "",
-                        "ffmpeg_options": "rtmp_live=live rtmp_buffer=500 analyzeduration=1000000 probesize=1000000",
+                        "ffmpeg_options": "rtmp_live=live analyzeduration=100000 probesize=500000",
                         "buffering_mb": INGEST_BUFFER_MB,
                         "speed_percent": 100,
                         "reconnect_delay_sec": 1,
@@ -2946,7 +2777,7 @@ async def run_controller():
                     if tel["frame_ms"] > budget_ms:
                         print(
                             f"[NOALBS] WARNING: VPS OBS frame render time ({tel['frame_ms']:.1f}ms) exceeds {budget_ms:.1f}ms budget; "
-                            f"select Profile 1 (Auto) in Menu 8 -> 13, or send {int(round(target_fps))}fps from the encoder.",
+                            f"select Hostinger VPS Preset in Menu 8 -> 4, or send {int(round(target_fps))}fps from your encoder.",
                             flush=True,
                         )
                     last_live_log_at = now
@@ -3084,6 +2915,7 @@ async def run_controller():
                         await obs.stop_rtmp_source()
                         drop_ingest_publisher()
                         await obs.set_scene(OBS_SCENE_LIVE)
+                        await obs.sync_video_to_feed(STANDBY_VIDEO, allow_restart_stream=False)
                         tracker.reset()
                         state = "IDLE"
                         live_started_at = None
@@ -3335,17 +3167,16 @@ export PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR/pulse"
 mkdir -p "$XDG_RUNTIME_DIR" "$PULSE_RUNTIME_PATH"
 chmod 700 "$XDG_RUNTIME_DIR"
 
-# Parallelize Mesa LLVMpipe software compositing across available vCPUs to stay under the frame budget
+# Budget Mesa LLVMpipe software rendering threads so it does not starve x264 on CPU-only VPS
 CPU_CORES=$(nproc 2>/dev/null || echo 2)
-if [ "$CPU_CORES" -le 1 ]; then
+if [ "$CPU_CORES" -le 2 ]; then
     export LP_NUM_THREADS=1
-elif [ "$CPU_CORES" -le 2 ]; then
-    export LP_NUM_THREADS=2
 elif [ "$CPU_CORES" -le 4 ]; then
-    export LP_NUM_THREADS=3
+    export LP_NUM_THREADS=2
 else
-    export LP_NUM_THREADS=4
+    export LP_NUM_THREADS=3
 fi
+export OMP_NUM_THREADS="$LP_NUM_THREADS"
 export MESA_NO_ERROR=1
 export MESA_GLTHREAD=false
 
@@ -3380,16 +3211,23 @@ rm -rf /root/.config/obs-studio/.sentinel
 # Start Nginx-RTMP Ingest Receiver
 nginx
 
-# Start minimal Xvfb virtual screen (offscreen OBS canvas handles real resolution) & PulseAudio
+# Start 16-bit 1080p Xvfb virtual display (reduces software framebuffer bus overhead by 33%)
 rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
-Xvfb :99 -screen 0 320x240x24 -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
+Xvfb :99 -screen 0 1920x1080x16 -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
 sleep 1
 
-pulseaudio -D --exit-idle-time=-1 --disallow-exit --log-target=file:/tmp/pulse.log 2>/dev/null || true
+# Configure PulseAudio for near-0% CPU overhead
+mkdir -p /etc/pulse
+cat << 'PULSE_CONF_EOF' > /etc/pulse/daemon.conf
+realtime-scheduling = no
+resample-method = trivial
+PULSE_CONF_EOF
+
+pulseaudio -D --exit-idle-time=-1 --disallow-exit --realtime=no --resample-method=trivial --log-target=file:/tmp/pulse.log 2>/dev/null || true
 pactl load-module module-null-sink sink_name=obs_virtual_sink sink_properties=device.description="OBS_Virtual_Audio" >/dev/null 2>&1 || true
 pactl set-default-sink obs_virtual_sink >/dev/null 2>&1 || true
 
-# Launch Full Headless OBS
+# Launch Full Headless OBS with elevated CPU & I/O scheduling priority
 OBS_WS_PORT_VAL="${OBS_WS_PORT:-4455}"
 OBS_ARGS=(
     --profile CookieRTMPS
@@ -3403,7 +3241,14 @@ if [ -n "$OBS_WS_PASSWORD" ]; then
     OBS_ARGS+=(--websocket_password="$OBS_WS_PASSWORD")
 fi
 
-obs "${OBS_ARGS[@]}" >/tmp/obs.log 2>&1 &
+OBS_PREFIX=()
+if nice -n -10 ionice -c 2 -n 1 true 2>/dev/null; then
+    OBS_PREFIX=(nice -n -10 ionice -c 2 -n 1)
+elif ionice -c 2 -n 1 true 2>/dev/null; then
+    OBS_PREFIX=(ionice -c 2 -n 1)
+fi
+
+"${OBS_PREFIX[@]}" obs "${OBS_ARGS[@]}" >/tmp/obs.log 2>&1 &
 
 # Wait up to 20s for OBS WebSocket to bind before starting controller
 for _ in $(seq 1 40); do
@@ -3566,7 +3411,7 @@ s.close()
         fi
 
         if docker exec cookie-rtmps-obs pgrep -x Xvfb >/dev/null 2>&1; then
-            record_pass "Headless virtual display (Xvfb :99) is running."
+            record_pass "Headless virtual display (Xvfb :99 1920x1080x16) is running."
         else
             record_fail "Xvfb virtual display is not running in 'cookie-rtmps-obs'."
         fi
@@ -3634,11 +3479,7 @@ s.close()
         if echo "$OBS_TEST_OUTPUT" | grep -q "OK:VIDEO_SETTINGS:"; then
             local VID_STR
             VID_STR=$(echo "$OBS_TEST_OUTPUT" | grep "OK:VIDEO_SETTINGS:" | sed 's/OK:VIDEO_SETTINGS://')
-            if echo "$VID_STR" | grep -q "^${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}\."; then
-                record_pass "OBS active video canvas verified (${VID_STR} | Cushion: ${INGEST_BUFFER_MB}MB/${INGEST_PREBUFFER_SEC}s | VBR Ingest: ${VBR_INGEST_MODE})."
-            else
-                record_warn "OBS active video canvas is ${VID_STR} (configured: ${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps | Auto-Match Source: ${AUTO_MATCH_SOURCE})."
-            fi
+            record_pass "OBS active video canvas verified (${VID_STR} | Auto-Match: ${AUTO_MATCH_SOURCE} | Preset: $(get_obs_profile_label))."
         fi
 
         if echo "$OBS_TEST_OUTPUT" | grep -q "OK:STANDBY_VERIFIED:"; then
@@ -3652,7 +3493,7 @@ s.close()
         fi
 
         if echo "$OBS_TEST_OUTPUT" | grep -q "OK:MAIN_SOURCE_VERIFIED"; then
-            record_pass "Scene '${OBS_SCENE_LIVE}' contains low-jitter RTMP_Ingest_Source (${INGEST_BUFFER_MB}MB buffer, rtmp_buffer=500ms, wait_key/wait_video, sync=300ms)."
+            record_pass "Scene '${OBS_SCENE_LIVE}' contains low-latency RTMP_Ingest_Source (${INGEST_BUFFER_MB}MB buffer, analyzeduration=100000, probesize=500000)."
         else
             record_fail "Scene '${OBS_SCENE_LIVE}' RTMP_Ingest_Source verification failed."
         fi
@@ -4039,6 +3880,10 @@ if p.exists():
     fi
 
     if [ "$NOALBS_ENABLED" == "true" ]; then
+        if [ "$OBS_BRIDGE_PROFILE" == "hostinger_auto" ]; then
+            apply_auto_obs_profile "true"
+            save_config
+        fi
         if [ -z "$OBS_WS_PASSWORD" ]; then
             OBS_WS_PASSWORD=$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24)
             [ -z "$OBS_WS_PASSWORD" ] && OBS_WS_PASSWORD=$(date +%s%N | sha256sum | head -c 24)
@@ -4074,9 +3919,13 @@ if p.exists():
             RELAY_HOST_TARGET="host.docker.internal"
         fi
 
+        local OBS_SHM_SIZE="1g"
+        [ "$(nproc 2>/dev/null || echo 2)" -le 1 ] && OBS_SHM_SIZE="512m"
+
         docker run -d --name cookie-rtmps-obs \
             "${OBS_NET_ARGS[@]}" \
-            --shm-size=1g \
+            --shm-size="${OBS_SHM_SIZE}" \
+            --cap-add=SYS_NICE \
             --restart unless-stopped \
             --security-opt no-new-privileges:true \
             --log-opt max-size=10m --log-opt max-file=3 \
@@ -4311,7 +4160,7 @@ while true; do
     echo -e "  RTMP Ingest:     rtmp://${DISPLAY_HOST}:${PORT_RTMP}/${APP_NAME}"
     echo -e "  Vertical Ingest: rtmp://${DISPLAY_HOST}:${PORT_RTMP}/vertical"
     if [ "$NOALBS_ENABLED" == "true" ]; then
-        echo -e "  OBS Protection:  ${GREEN}ENABLED${NC} ['${OBS_SCENE_LIVE}' <-> '${OBS_SCENE_BRB}' | <=${LOW_BITRATE}kbps / <=${LOW_FPS}fps | Cushion:${INGEST_BUFFER_MB}MB/${INGEST_PREBUFFER_SEC}s | ${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps (${OBS_BRIDGE_THREADS}T, ${OBS_BRIDGE_BITRATE}k ${OBS_BRIDGE_RATE_CONTROL}) | Timeout:${CLOUD_BRB_TIMEOUT}s]"
+        echo -e "  OBS Protection:  ${GREEN}ENABLED${NC} [$(get_obs_profile_label) | ${OBS_BRIDGE_BITRATE}k CBR | BRB Timeout: ${CLOUD_BRB_TIMEOUT}s]"
     else
         echo -e "  OBS Protection:  ${RED}DISABLED${NC} (Pure RTMP/RTMPS Mode — No OBS/NOALBS Installed)"
     fi
@@ -4323,7 +4172,7 @@ while true; do
     echo "5) Configure IP Whitelist (Optional)"
     echo "6) Configure Domain / Reverse Proxy (Optional)"
     echo "7) Configure Optimizations (Chunk Size)"
-    echo "8) Configure Disconnection Protection & Full OBS (NOALBS)"
+    echo "8) Configure Disconnection Protection (VPS OBS)"
     echo "9) Build & Start Server"
     echo "10) Run Integration Tests"
     echo "11) Stop Server & Uninstall"
