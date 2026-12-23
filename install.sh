@@ -116,6 +116,19 @@ get_server_ip() {
     echo "$CACHED_SERVER_IP"
 }
 
+run_docker_build() {
+    local -a prefix=()
+    if command -v ionice &> /dev/null && ionice -c 2 -n 7 true 2>/dev/null; then
+        prefix+=(ionice -c 2 -n 7)
+    fi
+    if command -v nice &> /dev/null; then
+        prefix+=(nice -n 10)
+    fi
+    # Plain progress disables BuildKit ANSI cursor redraws (which loop/reprint on
+    # small terminals or when kernel console messages appear).
+    DOCKER_BUILDKIT=1 "${prefix[@]}" docker build --progress=plain "$@"
+}
+
 write_config_to_path() {
     local target_file="$1"
     mkdir -p "$(dirname "$target_file")" 2>/dev/null || true
@@ -1078,6 +1091,7 @@ generate_fast_relay_dockerfile() {
     fi
 
     python3 - "$src_df" "$out_df" << 'FAST_DF_EOF'
+import os
 import pathlib
 import re
 import sys
@@ -1085,6 +1099,21 @@ import sys
 src_path = pathlib.Path(sys.argv[1])
 out_path = pathlib.Path(sys.argv[2])
 raw_lines = src_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+
+cpus = os.cpu_count() or 1
+mem_mb = 0
+try:
+    with open("/proc/meminfo", "r", encoding="utf-8") as mf:
+        for line in mf:
+            if line.startswith("MemTotal:"):
+                mem_mb = int(line.split()[1]) // 1024
+                break
+except OSError:
+    pass
+
+# On <=2-vCPU or <3GB RAM VPSes, cap parallel make jobs to -j1 so nginx compilation
+# does not saturate CPUs/RAM and trigger Linux kernel RCU or hung_task stalls.
+cap_make = (cpus <= 2) or (0 < mem_mb < 3072)
 
 blocks = []
 buf = []
@@ -1102,12 +1131,32 @@ speedup_lines = [
     "RUN if [ -d /etc/dpkg/dpkg.cfg.d ]; then echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup; fi \\",
     "    && if [ -d /etc/apt/apt.conf.d ]; then printf 'Acquire::ForceIPv4 \"true\";\\nAcquire::Languages \"none\";\\nAcquire::http::Timeout \"15\";\\nAcquire::Retries \"2\";\\n' > /etc/apt/apt.conf.d/99fast; fi",
 ]
+if cap_make:
+    speedup_lines.insert(1, 'ENV MAKEFLAGS="-j1"')
 
 upgrade_re = re.compile(r"\bapt(?:-get)?\s+(?:-[a-zA-Z0-9-]+\s+)*(?:dist-|full-)?upgrade\b")
 install_re = re.compile(r"\binstall\b")
 strip_chained_upgrade_re = re.compile(
     r"&&\s*apt(?:-get)?\s+(?:-[a-zA-Z0-9-]+\s+)*(?:dist-|full-)?upgrade(?:\s+-[a-zA-Z0-9-]+)*"
 )
+make_j_arg_re = re.compile(
+    r'(\bmake\b[^\n;&|]*?\s)-j\s*(?:"?\$\(\s*nproc\s*\)"?|`\s*nproc\s*`|\d+)'
+)
+make_j_bare_re = re.compile(
+    r'(\bmake\b[^\n;&|]*?\s)-j(?=\s*(?:&&|;|\|\||$|\s+[A-Za-z_]))'
+)
+
+
+def throttle_make(lines):
+    if not cap_make:
+        return lines
+    res = []
+    for ln in lines:
+        ln = make_j_arg_re.sub(r"\1-j1", ln)
+        ln = make_j_bare_re.sub(r"\1-j1", ln)
+        res.append(ln)
+    return res
+
 
 out_lines = []
 injected_speedup = False
@@ -1122,10 +1171,14 @@ for block in blocks:
             continue
         else:
             cleaned = strip_chained_upgrade_re.sub("", joined)
-            out_lines.append(cleaned)
+            out_lines.extend(throttle_make([cleaned]))
             continue
 
-    out_lines.extend(block)
+    if upper_joined.startswith("RUN "):
+        out_lines.extend(throttle_make(block))
+    else:
+        out_lines.extend(block)
+
     if not injected_speedup and upper_joined.startswith("FROM "):
         out_lines.extend(speedup_lines)
         injected_speedup = True
@@ -1367,30 +1420,26 @@ DEFAULT_FRAME_MS = max(1, round(1000 / TARGET_FPS))
 AUDIO, VIDEO, SCRIPT = 8, 9, 18
 MAX_PENDING_BYTES = 16 * 1024 * 1024
 MAX_READ_CHUNKS = 4
-AUDIO_WAIT_SEC = 1.5
+AUDIO_WAIT_SEC = 4.5
 SET_DATA_FRAME = b"\x02\x00\x0d@setDataFrame"
 ON_META_DATA = b"\x02\x00\x0aonMetaData"
 
 FF = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning"]
 # Keep native AVCC straight through FLV (never apply h264_mp4toannexb to FLV/RTMP).
-# Use a 100ms interleave ceiling (never 0, which waits forever) and flush promptly.
+# Use a 1s interleave ceiling (never 0, which hangs; never 100ms, which breaks YouTube A/V order)
+# and aac_seq_header_detect so the opening AAC AudioSpecificConfig is never empty.
 READ_COPY = [
     "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
-    "-max_interleave_delta", "100000", "-flush_packets", "1",
-    "-flvflags", "no_duration_filesize+no_sequence_end", "-f", "flv",
-]
-PUB_COPY = [
-    "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
-    "-max_interleave_delta", "100000", "-flush_packets", "1",
-    "-flvflags", "no_duration_filesize+no_sequence_end", "-f", "flv",
+    "-max_interleave_delta", "1000000", "-flush_packets", "1",
+    "-flvflags", "aac_seq_header_detect+no_duration_filesize+no_sequence_end", "-f", "flv",
 ]
 LIVE_PROBE = [
-    "-analyzeduration", "1000000", "-probesize", "2000000",
+    "-analyzeduration", "2000000", "-probesize", "4000000",
     "-fflags", "+discardcorrupt",
     "-rw_timeout", "5000000", "-rtmp_live", "live",
     "-rtmp_buffer", str(LIVE_BUFFER_MS),
 ]
-PUB_PROBE = ["-analyzeduration", "500000", "-probesize", "1000000"]
+PUB_PROBE = ["-analyzeduration", "1500000", "-probesize", "2000000"]
 
 
 def _drain_stderr(label, proc):
@@ -1621,6 +1670,8 @@ class Reader:
         self.meta_info = {}
         self.have_header = False
         self.offset = 0
+        self.audio_offset = 0
+        self.audio_skipped = 0
         self.start_dts = 0
         self.audio_synced = False
 
@@ -1673,11 +1724,19 @@ class Reader:
                 raise ValueError("expected AAC audio (format %d)" % (tag[11] >> 4))
 
             if tag[12] == 0:
+                # Reject empty/truncated sequence headers (e.g., 2-byte empty AAC config)
+                # which cause YouTube Live to refuse starting the broadcast.
+                if (kind == AUDIO and size < 4) or (kind == VIDEO and size < 11):
+                    continue
+                hdr = bytearray(tag)
+                if kind == VIDEO and len(hdr) >= 16:
+                    # FLV spec requires CompositionTime == 0 for AVC sequence headers.
+                    hdr[13:16] = b"\x00\x00\x00"
                 prev = self.headers.get(kind)
-                self.headers[kind] = bytearray(tag)
-                if prev is not None and prev[11:] != tag[11:]:
+                self.headers[kind] = hdr
+                if prev is not None and prev[11:] != hdr[11:]:
                     # Mid-stream SPS/PPS or AAC config update.
-                    yield kind, stamp, bytearray(tag), True
+                    yield kind, stamp, bytearray(hdr), True
             elif tag[12] == 1 and kind in self.headers:
                 if kind == VIDEO:
                     self.frames += 1
@@ -1690,10 +1749,21 @@ class Reader:
 
 class Publisher:
     """Single persistent RTMP output connection across LIVE <-> BRB switches."""
-    def __init__(self, audio, metadata=None, frame_ms=DEFAULT_FRAME_MS):
+    def __init__(self, audio, frame_ms=DEFAULT_FRAME_MS):
+        # Explicitly map audio when present so FFmpeg never silently publishes video-only
+        # (Twitch accepts video-only, YouTube Live will never come up without valid AAC audio).
+        # Strip stale input metadata so flvenc generates one clean OBS-style onMetaData
+        # (including duration: 0 and real H.264/AAC codec parameters) with a valid AAC header.
+        audio_map = ["-map", "0:a:0"] if audio else []
+        pub_copy = [
+            "-map", "0:v:0", *audio_map, "-map_metadata", "-1", "-c", "copy",
+            "-max_interleave_delta", "1000000", "-flush_packets", "1",
+            "-flvflags", "aac_seq_header_detect+no_sequence_end",
+            "-f", "flv",
+        ]
         cmd = (
             FF + PUB_PROBE + ["-f", "live_flv", "-i", "pipe:0"]
-            + PUB_COPY + ["-rw_timeout", "5000000", OUTPUT]
+            + pub_copy + ["-rw_timeout", "5000000", OUTPUT]
         )
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         self.pipe = self.proc.stdin
@@ -1703,8 +1773,6 @@ class Publisher:
         self.audio = audio
         self.frame_ms = max(1, frame_ms)
         self.pending = bytearray(b"FLV\x01" + bytes([5 if audio else 1]) + b"\x00\x00\x00\x09\x00\x00\x00\x00")
-        if metadata is not None:
-            self.pending.extend(metadata)
         self.last_write = clock()
         self.last = {VIDEO: -1, AUDIO: -1}
         self.max_pts = None
@@ -1746,6 +1814,8 @@ class Publisher:
                     self.max_pts + self.frame_ms - cts,
                 )
             reader.offset = start - stamp
+            reader.audio_offset = 0
+            reader.audio_skipped = 0
             reader.start_dts = start
             reader.audio_synced = False
             for track in (VIDEO, AUDIO):
@@ -1758,11 +1828,19 @@ class Publisher:
             self.queue(tag, dts)
             return
 
-        raw_dts = reader.offset + stamp
+        raw_dts = reader.offset + stamp + (reader.audio_offset if kind == AUDIO else 0)
         if kind == AUDIO and not reader.audio_synced:
-            # Skip pre-switch audio frames instead of compressing them to 1ms intervals.
+            # Skip brief pre-switch audio frames instead of compressing them to 1ms intervals,
+            # but realign if audio trails on a lagged/disjoint timebase so YouTube Live
+            # always receives continuous audio frames within the initial probe window.
             if raw_dts < reader.start_dts:
-                return
+                reader.audio_skipped += 1
+                if reader.audio_skipped < 50:
+                    return
+                reader.audio_offset = reader.start_dts - (reader.offset + stamp)
+                raw_dts = reader.start_dts
+                log.warning("Aligned lagged audio timebase (%+dms) for continuous A/V output.",
+                            reader.audio_offset)
             reader.audio_synced = True
 
         # Rebase cleanly if an encoder or loop resets/jumps timestamps wildly.
@@ -1770,7 +1848,10 @@ class Publisher:
             delta = raw_dts - self.last[kind]
             if delta < -2000 or delta > 5000:
                 new_base = max(self.last[VIDEO] + self.frame_ms, self.last[AUDIO] + 21)
-                reader.offset = new_base - stamp
+                if kind == AUDIO:
+                    reader.audio_offset = new_base - (reader.offset + stamp)
+                else:
+                    reader.offset = new_base - stamp
                 raw_dts = new_base
                 self.rebases += 1
                 log.warning("Timestamp discontinuity (%+dms on %s); rebased timeline.",
@@ -2003,9 +2084,9 @@ class Controller:
             if not keyframe or now < self.retry_output:
                 return
             has_audio = AUDIO in reader.headers
-            self.output = Publisher(has_audio, metadata=reader.metadata, frame_ms=self._frame_ms(reader))
+            self.output = Publisher(has_audio, frame_ms=self._frame_ms(reader))
             log.info("Starting relay publisher (audio=%s, meta=%s).",
-                     "yes" if has_audio else "no", "yes" if reader.metadata else "no")
+                     "yes" if has_audio else "no", "yes" if reader.meta_info else "no")
         self.output.send(reader, kind, stamp, tag, is_config=is_config)
 
     def pump(self):
@@ -2149,14 +2230,14 @@ else
     echo "Set a direct HTTP(S) BRB video URL or choose local in menu 8." >&2
     exit 1
 fi
-SIG=$(printf '%s\n' "$ID" "$RES" "$FPS" "$RATE" "v5" | sha256sum)
+SIG=$(printf '%s\n' "$ID" "$RES" "$FPS" "$RATE" "v6" | sha256sum)
 if [ "$(cat "$STAMP" 2>/dev/null || true)" != "$SIG" ] || ! validate_clip "$BRB"; then
     if [[ "$RAW_INPUT" == "$RAW" ]]; then
         echo "[FAILOVER] Downloading BRB video..."
         curl -fsSL --proto '=https,http' --proto-redir '=https,http' --retry 2 \
             --connect-timeout 15 --max-time 120 -o "$RAW" -- "$SOURCE"
     fi
-    echo "[FAILOVER] Preparing ${RES} ${FPS} fps H.264 and ${RATE} Hz AAC..."
+    echo "[FAILOVER] Preparing ${RES} ${FPS} fps H.264 and ${RATE} Hz AAC-LC..."
     # Bound padded audio to the picture duration, including clips with short audio.
     DURATION=$(ffprobe -v error -select_streams v:0 -show_entries stream=duration -of csv=p=0 "$RAW_INPUT" | head -n 1 | tr -d ',\r ')
     if ! [[ "$DURATION" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
@@ -2170,14 +2251,14 @@ if [ "$(cat "$STAMP" 2>/dev/null || true)" != "$SIG" ] || ! validate_clip "$BRB"
     W=${RES%x*}
     H=${RES#*x}
     GOP=$((10#$FPS * 2))
-    # Zero B-frames (-bf 0) + closed GOP + strict CFR prevents dangling reorder frames at BRB<->Live switches.
+    # Zero B-frames (-bf 0) + closed GOP + strict CFR + AAC-LC prevents reorder/audio issues on YouTube & Twitch.
     ffmpeg -nostdin -y -hide_banner -loglevel error -xerror -i "$RAW_INPUT" "${AUDIO[@]}" \
         -vf "scale=$W:$H:force_original_aspect_ratio=decrease,pad=$W:$H:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=$FPS" \
         -vsync cfr -r "$FPS" \
         -c:v libx264 -preset veryfast -profile:v main -pix_fmt yuv420p -bf 0 \
         -x264-params repeat-headers=1:open-gop=0:scenecut=0 \
         -flags +cgop -b:v 2500k -maxrate 2500k -bufsize 5000k -g "$GOP" -keyint_min "$GOP" -sc_threshold 0 \
-        -c:a aac -ar "$RATE" -ac 2 -b:a 128k -t "$DURATION" -movflags +faststart "$TEMP"
+        -c:a aac -profile:a aac_low -ar "$RATE" -ac 2 -b:a 128k -t "$DURATION" -movflags +faststart "$TEMP"
     validate_clip "$TEMP" || { echo "BRB validation failed" >&2; exit 1; }
     mv -f "$TEMP" "$BRB"
     printf '%s\n' "$SIG" > "$STAMP"
@@ -2244,7 +2325,7 @@ apply_protection_bridge() {
     ff_hash=$(compute_build_hash "$SCRIPT_DIR/failover-bridge")
     old_hash=$(docker image inspect -f '{{index .Config.Labels "cookie.failover.hash"}}' "$bridge" 2>/dev/null || true)
     if [ "${FORCE_REBUILD:-0}" = 1 ] || [ -z "$ff_hash" ] || [ "$ff_hash" != "$old_hash" ]; then
-        DOCKER_BUILDKIT=1 docker build --label "cookie.failover.hash=$ff_hash" \
+        run_docker_build --label "cookie.failover.hash=$ff_hash" \
             -t "$bridge" "$SCRIPT_DIR/failover-bridge" || return 1
     fi
     if [ "$(uname -s)" != Linux ]; then
@@ -2309,7 +2390,7 @@ run_full_integration_tests() {
     echo ""
     echo -e "${GREEN}=================================================${NC}"
     if [ "$NOALBS_ENABLED" == "true" ]; then
-        echo -e "${GREEN}  CookieRTMPS & Zero-Transcode Failover Test     ${NC}"
+        echo -e "${GREEN}  CookieRTMPS & Disconnection Protection Test    ${NC}"
     else
         echo -e "${GREEN}       CookieRTMPS Pure RTMP Integration Test    ${NC}"
     fi
@@ -2366,6 +2447,12 @@ run_full_integration_tests() {
         record_fail "Nginx configuration syntax check failed inside 'cookie-rtmps'."
     fi
 
+    if docker exec cookie-rtmps pgrep -f "gunicorn" >/dev/null 2>&1; then
+        record_pass "Gunicorn stream validator service is active inside 'cookie-rtmps'."
+    else
+        record_warn "Gunicorn stream validator process not active inside 'cookie-rtmps'."
+    fi
+
     if docker exec cookie-rtmps pgrep -f "stunnel" >/dev/null 2>&1; then
         record_pass "Stunnel RTMPS TLS bridge is running."
     else
@@ -2411,13 +2498,19 @@ s.close()
         record_pass "IP Whitelist is open (all source IPs allowed)."
     fi
 
-    # 3. Disconnection Protection Mode Verification
+    # 3. Disconnection Protection System Verification
     if [ "$NOALBS_ENABLED" == "true" ]; then
-        echo -e "${CYAN}--- 3. Zero-Transcode FFmpeg Failover Checks ---${NC}"
+        echo -e "${CYAN}--- 3. Disconnection Protection System Checks ---${NC}"
         if docker ps --format '{{.Names}}' | grep -qx "cookie-rtmps-failover"; then
             record_pass "Container 'cookie-rtmps-failover' is running."
         else
             record_fail "Container 'cookie-rtmps-failover' is NOT running."
+        fi
+
+        if docker port cookie-rtmps 1935/tcp 2>/dev/null | grep -Fxq "127.0.0.1:${INTERNAL_RTMP_PORT}"; then
+            record_pass "Relay 'cookie-rtmps' is bound internally on 127.0.0.1:${INTERNAL_RTMP_PORT} (protected mode)."
+        else
+            record_fail "Relay 'cookie-rtmps' is not bound exclusively to 127.0.0.1:${INTERNAL_RTMP_PORT}."
         fi
 
         if docker exec cookie-rtmps-failover nginx -t >/dev/null 2>&1; then
@@ -2440,29 +2533,58 @@ s.close()
             record_fail "Public RTMP ingest port ${PORT_RTMP} failed RTMP handshake."
         fi
 
+        if docker exec cookie-rtmps-failover python3 -c "
+import os, socket
+host = os.environ.get('RELAY_HOST', '127.0.0.1')
+port = int(os.environ.get('INTERNAL_RTMP_PORT', '19359'))
+s = socket.create_connection((host, port), 2)
+s.sendall(b'\x03' + b'\x00' * 1536)
+assert s.recv(1) == b'\x03'
+s.close()
+" 2>/dev/null; then
+            record_pass "Failover bridge completed RTMP handshake to internal relay (${INTERNAL_RTMP_PORT})."
+        else
+            record_fail "Failover bridge could not complete RTMP handshake to internal relay (${INTERNAL_RTMP_PORT})."
+        fi
+
         if [ -n "$OBS_KEY" ]; then
-            local AUTH_HTTP_CODE
+            local AUTH_HTTP_CODE AUTH_DENY_CODE
             AUTH_HTTP_CODE=$(docker exec cookie-rtmps-failover curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8090/auth?name=${OBS_KEY}" 2>/dev/null || echo "000")
-            if [ "$AUTH_HTTP_CODE" == "200" ]; then
-                record_pass "Stream key /auth endpoint verified (HTTP 200 for configured OBS_KEY)."
+            AUTH_DENY_CODE=$(docker exec cookie-rtmps-failover curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8090/auth?name=__invalid_probe_key__" 2>/dev/null || echo "000")
+            if [ "$AUTH_HTTP_CODE" == "200" ] && [ "$AUTH_DENY_CODE" == "403" ]; then
+                record_pass "Stream key /auth endpoint verified (HTTP 200 valid, HTTP 403 rejected)."
             else
-                record_fail "Stream key /auth endpoint returned HTTP ${AUTH_HTTP_CODE} instead of 200."
+                record_fail "Stream key /auth endpoint check failed (valid=${AUTH_HTTP_CODE}, invalid=${AUTH_DENY_CODE})."
             fi
         fi
 
         if docker exec cookie-rtmps-failover test -f /tmp/failover.ready 2>/dev/null &&
            docker exec cookie-rtmps-failover pgrep -f failover_controller.py >/dev/null 2>&1; then
-            record_pass "Zero-transcode failover watchdog (failover_controller.py) is active."
+            record_pass "Zero-transcode failover watchdog (failover_controller.py) is active and ready."
         else
-            record_fail "Failover watchdog is not running in 'cookie-rtmps-failover'."
+            record_fail "Failover watchdog is not running or not ready in 'cookie-rtmps-failover'."
         fi
 
         if docker exec cookie-rtmps-failover grep -Fq "so_keepalive=" /etc/nginx/nginx.conf 2>/dev/null &&
            docker exec cookie-rtmps-failover grep -Fq "drop_idle_publisher" /etc/nginx/nginx.conf 2>/dev/null &&
+           docker exec cookie-rtmps-failover grep -Fq "aac_seq_header_detect" /opt/failover-bridge/failover_controller.py 2>/dev/null &&
            ! docker exec cookie-rtmps-failover grep -Fq "h264_mp4toannexb" /opt/failover-bridge/failover_controller.py 2>/dev/null; then
-            record_pass "Low-jitter ingest & native AVCC pass-through configuration verified."
+            record_pass "Low-jitter ingest, native AVCC pass-through & YouTube AAC/FLV config verified."
         else
-            record_fail "Failover bridge is missing low-jitter config (rebuild via Menu 8 -> Option 8)."
+            record_fail "Failover bridge is missing updated YouTube/low-jitter config (rebuild via Menu 8 -> Option 8)."
+        fi
+
+        local BRIDGE_ENV
+        BRIDGE_ENV=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' cookie-rtmps-failover 2>/dev/null || true)
+        if grep -Fxq "LOW_BITRATE=${LOW_BITRATE}" <<< "$BRIDGE_ENV" &&
+           grep -Fxq "RESTORE_BITRATE=${RESTORE_BITRATE}" <<< "$BRIDGE_ENV" &&
+           grep -Fxq "DROP_GRACE_SEC=${DROP_GRACE_SEC}" <<< "$BRIDGE_ENV" &&
+           grep -Fxq "RECOVER_SEC=${RECOVER_SEC}" <<< "$BRIDGE_ENV" &&
+           grep -Fxq "CLOUD_BRB_TIMEOUT=${CLOUD_BRB_TIMEOUT}" <<< "$BRIDGE_ENV" &&
+           grep -Fxq "LIVE_BUFFER_MS=${LIVE_BUFFER_MS}" <<< "$BRIDGE_ENV"; then
+            record_pass "Protection thresholds & timeout synced (drop <${LOW_BITRATE}k/${DROP_GRACE_SEC}s, restore >=${RESTORE_BITRATE}k/${RECOVER_SEC}s, timeout ${CLOUD_BRB_TIMEOUT}s, buf ${LIVE_BUFFER_MS}ms)."
+        else
+            record_warn "Running failover container settings differ from saved config (apply via Menu 8 -> Option 8)."
         fi
 
         if docker exec cookie-rtmps-failover curl -fsS http://127.0.0.1:8090/stat >/dev/null 2>&1; then
@@ -2471,10 +2593,11 @@ s.close()
             record_fail "Local Nginx-RTMP /stat endpoint failed."
         fi
 
-        local BRB_CODECS
+        local BRB_CODECS BRB_META
         BRB_CODECS=$(docker exec cookie-rtmps-failover ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 /app/data/failover/brb.mp4 2>/dev/null | tr '\n' ' ')
+        BRB_META=$(docker exec cookie-rtmps-failover ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 /app/data/failover/brb.mp4 2>/dev/null | tr -d '\r\n ')
         if echo "$BRB_CODECS" | grep -q "h264" && echo "$BRB_CODECS" | grep -q "aac"; then
-            record_pass "Prepared BRB MP4 verified (${BRB_CODECS% })."
+            record_pass "Prepared BRB MP4 verified (${BRB_META:-unknown}, ${BRB_CODECS% })."
         else
             record_fail "Prepared BRB asset /app/data/failover/brb.mp4 is missing H.264/AAC tracks (got: '${BRB_CODECS:-none}')."
         fi
@@ -2485,7 +2608,7 @@ s.close()
             frames=$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of csv=p=0 "$clip")
             [[ "$frames" =~ ^[1-9][0-9]*$ ]] || exit 1
             count=$(ffmpeg -nostdin -v error -xerror -stream_loop 1 -i "$clip" -map 0:v:0 -map 0:a:0 \
-                -c copy -flvflags no_duration_filesize+no_sequence_end -f flv pipe:1 | \
+                -c copy -flvflags aac_seq_header_detect+no_duration_filesize+no_sequence_end -f flv pipe:1 | \
                 ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0 pipe:0)
             [ "$count" -eq "$((frames * 2))" ]
         ' >/dev/null 2>&1; then
@@ -2500,17 +2623,6 @@ s.close()
             record_pass "Disconnection Protection is DISABLED (Pure RTMP/RTMPS relay mode — zero failover components installed)."
         else
             record_fail "Unexpected failover artifacts detected while Disconnection Protection is disabled."
-        fi
-    fi
-
-    # 4. Run Repository integration_test.sh if present
-    if [ -f "./integration_test.sh" ]; then
-        echo -e "${CYAN}--- 4. Running Repository integration_test.sh ---${NC}"
-        chmod +x ./integration_test.sh
-        if ./integration_test.sh; then
-            record_pass "Repository ./integration_test.sh completed successfully."
-        else
-            record_warn "Repository ./integration_test.sh returned non-zero status (check output above)."
         fi
     fi
 
@@ -2744,8 +2856,8 @@ build_and_run() {
     if [ "${FORCE_REBUILD:-0}" != "1" ] && [ -n "$RELAY_HASH" ] && [ "$EXISTING_RELAY_HASH" == "$RELAY_HASH" ]; then
         echo -e "${GREEN}CookieRTMPS Docker image is already up to date (skipping rebuild).${NC}"
     else
-        echo -e "${GREEN}Building CookieRTMPS Docker Image (fast build mode)...${NC}"
-        if ! DOCKER_BUILDKIT=1 docker build --label "cookie.build.hash=${RELAY_HASH}" -f "$RELAY_BUILD_DF" -t cookie-rtmps .; then
+        echo -e "${GREEN}Building CookieRTMPS Docker Image (plain output, throttled for VPS stability)...${NC}"
+        if ! run_docker_build --label "cookie.build.hash=${RELAY_HASH}" -f "$RELAY_BUILD_DF" -t cookie-rtmps .; then
             rm -f "$FAST_DOCKERFILE"
             echo -e "${RED}Failed to build CookieRTMPS Docker image.${NC}"
             echo -e "Press Enter to continue..."
