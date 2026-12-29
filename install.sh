@@ -156,7 +156,6 @@ recover_config_from_container() {
 normalize_youtube_url() {
     local url="$1"
     [ -z "$url" ] && return 0
-    # Ensure backup URLs end with '/' so stream key joins cleanly as live2?backup=1/<KEY>
     case "$url" in
         *youtube.com/live2|*youtube.com/live2?backup=1|*127.0.0.1:19355/live2|*127.0.0.1:19357/live2|*127.0.0.1:19357/live2?backup=1)
             echo "${url}/"
@@ -1263,10 +1262,13 @@ for line in raw_lines:
 if buf:
     blocks.append(buf)
 
+# Force IPv4 globally (fixes pip3 & curl IPv6 hangs), unbuffer Python/pip output,
+# prefer prebuilt wheels on Python 3.13 (trixie), and disable dpkg PTY overhead.
 speedup_lines = [
-    "ENV DEBIAN_FRONTEND=noninteractive",
+    "ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_PREFER_BINARY=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_DEFAULT_TIMEOUT=30 PIP_RETRIES=3 PIP_PROGRESS_BAR=off",
     "RUN if [ -d /etc/dpkg/dpkg.cfg.d ]; then echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup; fi \\",
-    "    && if [ -d /etc/apt/apt.conf.d ]; then printf 'Acquire::ForceIPv4 \"true\";\\nAcquire::Languages \"none\";\\nAcquire::http::Timeout \"15\";\\nAcquire::Retries \"2\";\\n' > /etc/apt/apt.conf.d/99fast; fi",
+    "    && if [ -d /etc/apt/apt.conf.d ]; then printf 'Acquire::ForceIPv4 \"true\";\\nAcquire::Languages \"none\";\\nAcquire::http::Timeout \"15\";\\nAcquire::Retries \"2\";\\nDpkg::Use-Pty \"0\";\\n' > /etc/apt/apt.conf.d/99fast; fi \\",
+    "    && echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf",
 ]
 
 upgrade_re = re.compile(r"\bapt(?:-get)?\s+(?:-[a-zA-Z0-9-]+\s+)*(?:dist-|full-)?upgrade\b")
@@ -1274,7 +1276,16 @@ install_re = re.compile(r"\binstall\b")
 strip_chained_upgrade_re = re.compile(
     r"&&\s*apt(?:-get)?\s+(?:-[a-zA-Z0-9-]+\s+)*(?:dist-|full-)?upgrade(?:\s+-[a-zA-Z0-9-]+)*"
 )
+pip_split_re = re.compile(r"\s*&&\s*(?=(?:python3?\s+-m\s+)?pip3?\s+install\b)")
+pip_cmd_re = re.compile(r"\b(?:python3?\s+-m\s+)?pip3?\s+install\b")
 safe_cc_flags = "-O2 -Wno-error -Wno-implicit-fallthrough -Wno-cast-function-type"
+fast_pip_flags = "--prefer-binary --no-cache-dir --timeout 30 --retries 3 --progress-bar off"
+
+
+def inject_fast_pip_flags(text):
+    if "--prefer-binary" in text or not pip_cmd_re.search(text):
+        return text
+    return pip_cmd_re.sub(lambda m: f"{m.group(0)} {fast_pip_flags}", text)
 
 
 def upgrade_block_for_nginx_131(lines_in):
@@ -1308,7 +1319,23 @@ def upgrade_block_for_nginx_131(lines_in):
 
     text = re.sub(r"\bmake(\s+-j)", r"make -s\1", text)
     text = re.sub(r"\bmake(\s+install)\b", r"make -s\1", text)
+    text = inject_fast_pip_flags(text)
     return text.splitlines()
+
+
+def emit_run_block(block_lines, joined_text):
+    # Split combined "RUN apt-get ... && pip3 install ..." into two cached layers
+    # so apt/python3-pip finishes and caches separately from PyPI downloads.
+    upper_j = joined_text.upper()
+    if upper_j.startswith("RUN ") and not upper_j.startswith("RUN ["):
+        m = pip_split_re.search(joined_text)
+        if m:
+            before = joined_text[:m.start()]
+            if re.search(r"\bapt(?:-get)?\b", before) and not re.search(r"[({;]|\b(?:if|for|while|case)\b", before):
+                part1 = before.strip()
+                part2 = "RUN " + joined_text[m.end():].strip()
+                return upgrade_block_for_nginx_131([part1]) + upgrade_block_for_nginx_131([part2])
+    return upgrade_block_for_nginx_131(block_lines)
 
 
 out_lines = []
@@ -1324,10 +1351,10 @@ for block in blocks:
             continue
         else:
             cleaned = strip_chained_upgrade_re.sub("", joined)
-            out_lines.extend(upgrade_block_for_nginx_131([cleaned]))
+            out_lines.extend(emit_run_block([cleaned], cleaned))
             continue
 
-    out_lines.extend(upgrade_block_for_nginx_131(block))
+    out_lines.extend(emit_run_block(block, joined))
     if not injected_speedup and upper_joined.startswith("FROM "):
         out_lines.extend(speedup_lines)
         injected_speedup = True
@@ -1408,7 +1435,8 @@ ARG NGINX_VERSION=${NGINX_VERSION}
 ARG NGINX_SHA256=${NGINX_SHA256}
 
 RUN echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \\
-    && printf 'Acquire::ForceIPv4 "true";\\nAcquire::Languages "none";\\nAcquire::http::Timeout "15";\\nAcquire::Retries "2";\\n' > /etc/apt/apt.conf.d/99fast \\
+    && printf 'Acquire::ForceIPv4 "true";\\nAcquire::Languages "none";\\nAcquire::http::Timeout "15";\\nAcquire::Retries "2";\\nDpkg::Use-Pty "0";\\n' > /etc/apt/apt.conf.d/99fast \\
+    && echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf \\
     && apt-get update -qq \\
     && apt-get install -y -qq --no-install-recommends \\
         build-essential \\
@@ -1420,9 +1448,9 @@ RUN echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \\
     && rm -rf /var/lib/apt/lists/* \\
     && mkdir -p /tmp/build/rtmp-mod \\
     && cd /tmp/build \\
-    && curl -fsSL "https://nginx.org/download/nginx-\${NGINX_VERSION}.tar.gz" -o nginx.tar.gz \\
+    && curl -4 -fsSL "https://nginx.org/download/nginx-\${NGINX_VERSION}.tar.gz" -o nginx.tar.gz \\
     && echo "\${NGINX_SHA256}  nginx.tar.gz" | sha256sum -c - \\
-    && curl -fsSL "https://github.com/arut/nginx-rtmp-module/archive/refs/heads/master.tar.gz" -o rtmp.tar.gz \\
+    && curl -4 -fsSL "https://github.com/arut/nginx-rtmp-module/archive/refs/heads/master.tar.gz" -o rtmp.tar.gz \\
     && tar -xzf nginx.tar.gz \\
     && tar -xzf rtmp.tar.gz --strip-components=1 -C /tmp/build/rtmp-mod \\
     && cd "nginx-\${NGINX_VERSION}" \\
@@ -1448,10 +1476,11 @@ RUN echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \\
 
 FROM debian:bookworm-slim
 
-ENV DEBIAN_FRONTEND=noninteractive
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1
 
 RUN echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \\
-    && printf 'Acquire::ForceIPv4 "true";\\nAcquire::Languages "none";\\nAcquire::http::Timeout "15";\\nAcquire::Retries "2";\\n' > /etc/apt/apt.conf.d/99fast \\
+    && printf 'Acquire::ForceIPv4 "true";\\nAcquire::Languages "none";\\nAcquire::http::Timeout "15";\\nAcquire::Retries "2";\\nDpkg::Use-Pty "0";\\n' > /etc/apt/apt.conf.d/99fast \\
+    && echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf \\
     && apt-get update -qq \\
     && apt-get install -y -qq --no-install-recommends \\
         ca-certificates \\
@@ -1500,7 +1529,6 @@ try:
     drop_grace_sec = max(1, int(os.environ.get("DROP_GRACE_SEC", "5")))
 except ValueError:
     drop_grace_sec = 5
-# Give desktop OBS generous room to survive brief WAN/WireGuard hitches before TCP drop.
 drop_idle_sec = max(30, drop_grace_sec + 15)
 
 load_module_line = ""
@@ -1672,7 +1700,6 @@ LIVE_BUFFER_MS = min(3000, max(100, int(os.getenv("LIVE_BUFFER_MS", "500"))))
 DEFAULT_FRAME_MS = max(1, round(1000 / TARGET_FPS))
 
 AUDIO, VIDEO, SCRIPT = 8, 9, 18
-# Generous write queue & 15s stall tolerance absorb brief YouTube ingest pauses without tearing down the stream.
 MAX_PENDING_BYTES = 32 * 1024 * 1024
 OUTPUT_STALL_SEC = 15.0
 MAX_READ_CHUNKS = 4
@@ -1681,8 +1708,6 @@ SET_DATA_FRAME = b"\x02\x00\x0d@setDataFrame"
 ON_META_DATA = b"\x02\x00\x0aonMetaData"
 
 FF = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning"]
-# Keep native AVCC straight through FLV (no Annex-B bitstream filter on FLV/RTMP).
-# Use a 1.0s interleave ceiling (1000000us) so audio/video stay strictly interleaved for YouTube.
 READ_COPY = [
     "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
     "-max_interleave_delta", "1000000", "-flush_packets", "1",
@@ -1978,7 +2003,6 @@ class Reader:
 
             if tag[12] == 0:
                 cfg = bytearray(tag)
-                # FLV spec requires CompositionTimeOffset = 0 for AVC sequence headers.
                 if kind == VIDEO and len(cfg) >= 16:
                     cfg[13:16] = b"\x00\x00\x00"
                 prev = self.headers.get(kind)
@@ -2096,7 +2120,6 @@ class Publisher:
                 raw_dts = max(self.last[AUDIO] + 1, reader.start_dts)
             reader.audio_synced = True
 
-        # Rebase cleanly only on real encoder resets/rollovers while keeping A/V offset locked.
         if self.last[kind] >= 0:
             delta = raw_dts - self.last[kind]
             if delta < -5000 or delta > 15000:
@@ -2484,7 +2507,7 @@ SIG=$(printf '%s\n' "$ID" "$RES" "$FPS" "$RATE" "v5" | sha256sum)
 if [ "$(cat "$STAMP" 2>/dev/null || true)" != "$SIG" ] || ! validate_clip "$BRB"; then
     if [[ "$RAW_INPUT" == "$RAW" ]]; then
         echo "[FAILOVER] Downloading BRB video..."
-        curl -fsSL --proto '=https,http' --proto-redir '=https,http' --retry 2 \
+        curl -4 -fsSL --proto '=https,http' --proto-redir '=https,http' --retry 2 \
             --connect-timeout 15 --max-time 120 -o "$RAW" -- "$SOURCE"
     fi
     echo "[FAILOVER] Preparing ${RES} ${FPS} fps H.264 and ${RATE} Hz AAC..."
@@ -2523,10 +2546,6 @@ ENTRYPOINT_EOF
 }
 
 patch_and_verify_relay_config() {
-    # Harden cookie-rtmps for YouTube stability:
-    # - Relay server timeouts/pings/max_message/chunk_size ceiling
-    # - Fast push_reconnect 1s + YouTube Dual-Ingest (Primary + Backup)
-    # - Stunnel live DNS (delay = yes) + TCP keepalives + TCP_NODELAY
     docker exec cookie-rtmps python3 - "$APP_NAME" "$YOUTUBE_URL" "$YOUTUBE_KEY" "$YOUTUBE_DUAL_PUSH" "$V_YOUTUBE_URL" "$V_YOUTUBE_KEY" "$NOALBS_ENABLED" "$ACCEPTED_IP" << 'PY_RELAY_PATCH'
 import pathlib
 import re
@@ -2571,7 +2590,6 @@ for line in lines:
     s = line.strip()
     indent = line[:len(line) - len(line.lstrip())]
 
-    # Expand space/comma-separated allow publish lines in pure relay mode
     if not protected and s.startswith("allow publish ") and s.endswith(";"):
         raw = s[len("allow publish "):-1].strip()
         parts = [ip.strip() for ip in raw.replace(",", " ").split() if ip.strip()]
@@ -2581,14 +2599,12 @@ for line in lines:
             changed = True
             continue
 
-    # Cap chunk_size at 4096 (oversized chunks trigger random YouTube cutouts)
     m_cs = re.match(r"^chunk_size\s+(\d+)\s*;$", s)
     if m_cs and int(m_cs.group(1)) > 4096:
         new_lines.append(f"{indent}chunk_size 4096;")
         changed = True
         continue
 
-    # Ensure aggressive timeouts / pings on relay don't drop YouTube during brief pauses
     m_to = re.match(r"^timeout\s+(\d+)s\s*;$", s)
     if m_to and int(m_to.group(1)) < 60:
         new_lines.append(f"{indent}timeout 60s;")
@@ -2607,7 +2623,6 @@ for line in lines:
         changed = True
         continue
 
-    # Relax drop_idle_publisher on internal relay when failover bridge handles idle detection
     if protected:
         m_dip = re.match(r"^drop_idle_publisher\s+(\d+)s\s*;$", s)
         if m_dip and int(m_dip.group(1)) < 60:
@@ -2615,7 +2630,6 @@ for line in lines:
             changed = True
             continue
 
-    # Normalize push lines
     m_push = re.match(r"^push\s+(rtmps?://[^\s;]+)(.*);$", s)
     if m_push:
         fixed_url = normalize_rtmp_push_url(m_push.group(1))
@@ -2629,11 +2643,9 @@ for line in lines:
 
 text = "\n".join(new_lines) + "\n"
 
-# Inject YouTube-safe RTMP server-level directives inside rtmp { server { ... } }
 m_rtmp_srv = re.search(r"(rtmp\s*\{[^{}]*server\s*\{)", text, re.S)
 if m_rtmp_srv:
     srv_start = m_rtmp_srv.end()
-    # Look ahead before first application block
     next_app = text.find("application ", srv_start)
     srv_head = text[srv_start:next_app] if next_app != -1 else text[srv_start:srv_start + 500]
     srv_add = []
@@ -2705,7 +2717,6 @@ if changed:
         conf_path.write_text(orig, encoding="utf-8")
         sys.stderr.write(f"Relay nginx patch reverted (nginx -t failed): {res.stderr}\n")
 
-# Harden Stunnel for YouTube RTMPS (live DNS resolution on reconnect + TCP keepalives + TCP_NODELAY)
 all_yt_urls = " ".join([yt_url, yt_backup_url, vyt_url])
 need_19355 = "127.0.0.1:19355" in all_yt_urls
 need_19357 = "127.0.0.1:19357" in all_yt_urls
@@ -2733,7 +2744,6 @@ if stunnel_conf and (need_19355 or need_19357):
             f"socket = l:SO_KEEPALIVE=1\n"
             f"socket = r:SO_KEEPALIVE=1\n"
         )
-        # If port already exists in a section, ensure delay = yes and keepalives are present inside it
         sec_pat = re.compile(rf"(\[[^\]]+\][^\[]*?accept\s*=\s*127\.0\.0\.1:{port}[^\[]*)", re.S)
         m = sec_pat.search(cfg)
         if m:
@@ -2764,7 +2774,6 @@ if stunnel_conf and (need_19355 or need_19357):
 
     if stext != orig_st:
         stunnel_conf.write_text(stext, encoding="utf-8")
-        # Reload or start stunnel safely; revert if stunnel fails to stay up
         running = subprocess.run(["pgrep", "-f", "stunnel"], capture_output=True).returncode == 0
         if running:
             subprocess.run(["pkill", "-HUP", "stunnel"], check=False)
@@ -2787,7 +2796,8 @@ PY_RELAY_PATCH
 apply_protection_bridge() {
     local bridge=cookie-rtmps-failover previous="" old_running="" new_id=""
     local ff_hash old_hash host=127.0.0.1 opt relay_settings
-    local -a net_args=(--network host) bridge_args
+    local -a net_args=(--network host) bridge_args build_net_args=()
+    [ "$(uname -s)" = Linux ] && build_net_args=(--network=host)
     if [ "$NOALBS_ENABLED" != true ]; then
         echo "Enable Disconnection Protection first. No services changed."
         return 1
@@ -2834,7 +2844,7 @@ apply_protection_bridge() {
     old_hash=$(docker image inspect -f '{{index .Config.Labels "cookie.failover.hash"}}' "$bridge" 2>/dev/null || true)
     if [ "${FORCE_REBUILD:-0}" = 1 ] || [ "${FORCE_FAILOVER_REBUILD:-0}" = 1 ] || [ -z "$ff_hash" ] || [ "$ff_hash" != "$old_hash" ]; then
         echo -e "${GREEN}Building fresh Disconnection Protection image (Nginx ${NGINX_VERSION}, using cached Docker layers)...${NC}"
-        DOCKER_BUILDKIT=1 docker build --label "cookie.failover.hash=$ff_hash" \
+        DOCKER_BUILDKIT=1 docker build "${build_net_args[@]}" --label "cookie.failover.hash=$ff_hash" \
             -t "$bridge" "$SCRIPT_DIR/failover-bridge" || return 1
     fi
     if [ "$(uname -s)" != Linux ]; then
@@ -2999,7 +3009,6 @@ from urllib.parse import urlparse
 app_name, yt_url, yt_key, yt_dual = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "true"
 conf = pathlib.Path("/etc/nginx/nginx.conf").read_text(encoding="utf-8", errors="ignore")
 
-# Check relay stability directives
 for label, pat in [
     ("push_reconnect", r"\bpush_reconnect\s+\S+;"),
     ("timeout >=60s", r"\btimeout\s+([6-9]\d|\d{3,})s;"),
@@ -3387,7 +3396,6 @@ cleanup_old_rtmp_files() {
         rm -rf ./data ./logs ./obs-bridge ./failover-bridge "$PERSIST_USER_DIR" 2>/dev/null || true
         $SUDO rm -rf "$PERSIST_SYS_DIR" 2>/dev/null || true
     elif [ -d "./data" ]; then
-        # Preserve ./data/failover/brb.mp4 and ./data/failover/signature cache
         rm -f ./data/*.tmp ./data/*.log ./data/*.pid ./data/*.sock ./data/*.flv ./data/*.m3u8 ./data/failover/preparing.mp4 2>/dev/null || true
     fi
 
@@ -3412,10 +3420,8 @@ build_and_run() {
     fi
 
     echo -e "${YELLOW}Stopping existing services and removing Disconnection Protection components (keeping build & BRB caches)...${NC}"
-    # 1. Explicitly tear down ALL Disconnection Protection components first (without wiping cached layers/BRB cache)
     remove_disconnection_protection_components
 
-    # 2. Remove old relay containers and volumes
     local OLD_CONTAINERS OLD_VOLUMES
     OLD_CONTAINERS=$(docker ps -a --format '{{.ID}} {{.Names}} {{.Image}}' | grep -iE 'rtmp|rtmps|cookie|prism|nginx-rtmp' | awk '{print $1}' | sort -u)
     if [ -n "$OLD_CONTAINERS" ]; then
@@ -3455,7 +3461,6 @@ build_and_run() {
     YOUTUBE_URL=$(normalize_youtube_url "$YOUTUBE_URL")
     V_YOUTUBE_URL=$(normalize_youtube_url "$V_YOUTUBE_URL")
 
-    # Auto-fill vertical from horizontal using diversified ingest servers to prevent conflicts
     if [ -n "$YOUTUBE_KEY" ] && [ -z "$V_YOUTUBE_KEY" ]; then
         V_YOUTUBE_KEY="$YOUTUBE_KEY"
         V_YOUTUBE_URL=$(get_alternative_url "youtube" "$YOUTUBE_URL")
@@ -3524,11 +3529,14 @@ build_and_run() {
         "$SCRIPT_DIR/test_noalbs.py" "$SCRIPT_DIR/nginx" "$SCRIPT_DIR/stunnel" "$SCRIPT_DIR/cookie-nginx-rtmp" "$SCRIPT_DIR/noalbs")
     EXISTING_RELAY_HASH=$(docker image inspect -f '{{index .Config.Labels "cookie.build.hash"}}' cookie-rtmps 2>/dev/null || true)
 
+    local -a BUILD_NET_ARGS=()
+    [ "$(uname -s)" = "Linux" ] && BUILD_NET_ARGS=(--network=host)
+
     if [ "${FORCE_REBUILD:-0}" != "1" ] && [ -n "$RELAY_HASH" ] && [ "$EXISTING_RELAY_HASH" == "$RELAY_HASH" ]; then
         echo -e "${GREEN}CookieRTMPS Docker image (Nginx ${NGINX_VERSION}) is already up to date (using cached image).${NC}"
     else
         echo -e "${GREEN}Building CookieRTMPS Docker Image (Nginx ${NGINX_VERSION}, fast cached build)...${NC}"
-        if ! DOCKER_BUILDKIT=1 docker build --label "cookie.build.hash=${RELAY_HASH}" --label "cookie.nginx.version=${NGINX_VERSION}" -f "$RELAY_BUILD_DF" -t cookie-rtmps .; then
+        if ! DOCKER_BUILDKIT=1 docker build "${BUILD_NET_ARGS[@]}" --label "cookie.build.hash=${RELAY_HASH}" --label "cookie.nginx.version=${NGINX_VERSION}" -f "$RELAY_BUILD_DF" -t cookie-rtmps .; then
             rm -f "$FAST_DOCKERFILE"
             echo -e "${RED}Failed to build CookieRTMPS Docker image.${NC}"
             echo -e "Press Enter to continue..."
@@ -3600,11 +3608,9 @@ build_and_run() {
         sleep 0.5
     done
 
-    # Harden relay Nginx-RTMP, YouTube dual-ingest push, and Stunnel keepalives
     patch_and_verify_relay_config
 
     if [ "$NOALBS_ENABLED" == "true" ]; then
-        # Always install a fresh Disconnection Protection instance during Menu 9 (cached Docker layers & BRB clip preserved)
         if ! FORCE_FAILOVER_REBUILD=1 apply_protection_bridge; then
             echo -e "${RED}Disconnection protection is not ready. Check the error above.${NC}"
             echo "Press Enter to continue..."
