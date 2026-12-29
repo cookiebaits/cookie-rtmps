@@ -5,9 +5,10 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR" || exit 1
 
-# Pinned Nginx Target (Mainline 1.31.11 - Released 2026-12-09)
+# Pinned Latest Module Targets (Verified Dec 2026)
 NGINX_VERSION="1.31.11"
 NGINX_SHA256="70a9423c0adb82c6092ce2aed7b724c0fb5a50ca15749b1be36f5d76eb19915e"
+DEBIAN_BASE_IMAGE="debian:trixie-slim"
 
 # Colors
 RED='\033[0;31m'
@@ -1144,7 +1145,7 @@ configure_disconnection_protection() {
 }
 
 verify_nginx_131_compatibility() {
-    echo -e "${CYAN}Running Nginx ${NGINX_VERSION} pre-build deep compatibility check across repository files...${NC}"
+    echo -e "${CYAN}Running Nginx ${NGINX_VERSION} + Debian 13 (Trixie) + FFmpeg 7.1 pre-build compatibility scan...${NC}"
     if ! command -v python3 &> /dev/null; then
         echo -e "${YELLOW}[WARN] python3 unavailable; skipping deep static scan.${NC}"
         return 0
@@ -1167,7 +1168,7 @@ if df.is_file():
     has_source_nginx = bool(re.search(r"nginx[-_= ]\s*\d+\.\d+\.\d+|nginx\.org/download/nginx|NGINX_VERSION", text))
     has_apt_nginx = bool(re.search(r"apt(?:-get)?\s+install[^\n]*\bnginx\b", text))
     if has_source_nginx:
-        checks.append(f"Dockerfile builds Nginx from source -> will target nginx-{target_ver} with safe GCC flags.")
+        checks.append(f"Dockerfile builds Nginx from source -> targeting nginx-{target_ver} with GCC 14 safe flags.")
     elif has_apt_nginx:
         warnings.append(
             f"Dockerfile installs distro 'nginx' via apt rather than compiling from source; "
@@ -1176,12 +1177,14 @@ if df.is_file():
     if "--add-dynamic-module" in text:
         checks.append("Dockerfile compiles dynamic RTMP module against the same Nginx source tree (ABI-safe).")
     if "openssl-1.0" in text.lower():
-        errors.append("Dockerfile references OpenSSL 1.0, which is incompatible with modern Nginx 1.31.x builds.")
+        errors.append("Dockerfile references OpenSSL 1.0, which is incompatible with Nginx 1.31.x / Debian 13 builds.")
+    if re.search(r"\bFROM\b[^\n]*trixie", text, re.I) and re.search(r"\blibssl3\b", text):
+        checks.append("Detected Debian Trixie + libssl3 in Dockerfile -> will auto-map to libssl3t64.")
 else:
     warnings.append("No ./Dockerfile found in current directory.")
 
 scan_files = []
-for rel in ("docker-entrypoint.sh",):
+for rel in ("docker-entrypoint.sh", "tiktok_pusher.py", "stream_validator.py"):
     p = root / rel
     if p.is_file():
         scan_files.append(p)
@@ -1203,7 +1206,9 @@ for fpath in scan_files:
             warnings.append(f"{fpath.relative_to(root)}:{idx}: 'listen ... http2;' is deprecated in Nginx 1.31 (prefer 'http2 on;').")
         if re.search(r"\bworker_processes\s+(auto|[2-9]|[1-9]\d+)\s*;", stripped):
             warnings.append(f"{fpath.relative_to(root)}:{idx}: multi-worker RTMP detected; worker_processes 1 is recommended for nginx-rtmp stability on Nginx 1.31.")
-checks.append(f"Scanned {len(scan_files)} config/entrypoint file(s) for removed 1.25-1.31 directives.")
+        if re.search(r"(?:^|\s)-vsync\s+", stripped):
+            warnings.append(f"{fpath.relative_to(root)}:{idx}: deprecated FFmpeg '-vsync' found (prefer '-fps_mode' on FFmpeg 7.1+).")
+checks.append(f"Scanned {len(scan_files)} config/script file(s) for Nginx 1.31 & FFmpeg 7.1 compatibility.")
 
 rtmp_dir = root / "cookie-nginx-rtmp"
 if rtmp_dir.is_dir():
@@ -1214,7 +1219,7 @@ if rtmp_dir.is_dir():
             errors.append(
                 f"{cfile.relative_to(root)}: stack-allocated EVP_CIPHER_CTX is incompatible with OpenSSL 3.x (needs EVP_CIPHER_CTX_new())."
             )
-    checks.append(f"Scanned {len(c_files)} C/header file(s) in cookie-nginx-rtmp/ for OpenSSL 3 & Nginx 1.31 ABI issues.")
+    checks.append(f"Scanned {len(c_files)} C/header file(s) in cookie-nginx-rtmp/ for OpenSSL 3.5 & Nginx 1.31 ABI issues.")
 
 for msg in checks:
     print(f"  [OK]   {msg}")
@@ -1262,12 +1267,13 @@ for line in raw_lines:
 if buf:
     blocks.append(buf)
 
-# Force IPv4 globally (fixes pip3 & curl IPv6 hangs), unbuffer Python/pip output,
-# prefer prebuilt wheels on Python 3.13 (trixie), and disable dpkg PTY overhead.
+# Global IPv4 preference (fixes pip3/curl IPv6 hangs), dpkg speedups,
+# BuildKit-compatible apt/pip cache retention, and Python 3.13 binary wheels.
 speedup_lines = [
-    "ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_PREFER_BINARY=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_DEFAULT_TIMEOUT=30 PIP_RETRIES=3 PIP_PROGRESS_BAR=off",
-    "RUN if [ -d /etc/dpkg/dpkg.cfg.d ]; then echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup; fi \\",
-    "    && if [ -d /etc/apt/apt.conf.d ]; then printf 'Acquire::ForceIPv4 \"true\";\\nAcquire::Languages \"none\";\\nAcquire::http::Timeout \"15\";\\nAcquire::Retries \"2\";\\nDpkg::Use-Pty \"0\";\\n' > /etc/apt/apt.conf.d/99fast; fi \\",
+    "ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 PIP_CACHE_DIR=/root/.cache/pip PIP_PREFER_BINARY=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_DEFAULT_TIMEOUT=30 PIP_RETRIES=3 PIP_PROGRESS_BAR=off",
+    "RUN rm -f /etc/apt/apt.conf.d/docker-clean \\",
+    "    && if [ -d /etc/dpkg/dpkg.cfg.d ]; then echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup; fi \\",
+    "    && if [ -d /etc/apt/apt.conf.d ]; then printf 'Binary::apt::APT::Keep-Downloaded-Packages \"true\";\\nAcquire::ForceIPv4 \"true\";\\nAcquire::Languages \"none\";\\nAcquire::http::Timeout \"15\";\\nAcquire::Retries \"2\";\\nDpkg::Use-Pty \"0\";\\n' > /etc/apt/apt.conf.d/99fast; fi \\",
     "    && echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf",
 ]
 
@@ -1278,18 +1284,57 @@ strip_chained_upgrade_re = re.compile(
 )
 pip_split_re = re.compile(r"\s*&&\s*(?=(?:python3?\s+-m\s+)?pip3?\s+install\b)")
 pip_cmd_re = re.compile(r"\b(?:python3?\s+-m\s+)?pip3?\s+install\b")
-safe_cc_flags = "-O2 -Wno-error -Wno-implicit-fallthrough -Wno-cast-function-type"
-fast_pip_flags = "--prefer-binary --no-cache-dir --timeout 30 --retries 3 --progress-bar off"
+rtmp_old_tag_re = re.compile(r"(github\.com/arut/nginx-rtmp-module/archive/)(?:refs/tags/)?v?(1\.[0-2]\.\d+)\.tar\.gz")
+safe_cc_flags = (
+    "-O2 -Wno-error -Wno-implicit-fallthrough -Wno-cast-function-type "
+    "-Wno-incompatible-pointer-types -Wno-int-conversion -Wno-calloc-transposed-args"
+)
+fast_pip_flags = "--prefer-binary --timeout 30 --retries 3 --progress-bar off"
+
+# Detect if the source Dockerfile downloads a legacy arut/nginx-rtmp-module tag so paths stay aligned
+full_src_text = "\n".join(raw_lines)
+legacy_rtmp_tags = sorted(set(m.group(2) for m in rtmp_old_tag_re.finditer(full_src_text)))
 
 
 def inject_fast_pip_flags(text):
-    if "--prefer-binary" in text or not pip_cmd_re.search(text):
+    if not pip_cmd_re.search(text):
         return text
-    return pip_cmd_re.sub(lambda m: f"{m.group(0)} {fast_pip_flags}", text)
+    # Strip --no-cache-dir so BuildKit's /root/.cache/pip mount caches wheels across rebuilds
+    text = re.sub(r"\s--no-cache-dir\b", "", text)
+    if "--prefer-binary" not in text:
+        text = pip_cmd_re.sub(lambda m: f"{m.group(0)} {fast_pip_flags}", text)
+    return text
 
 
-def upgrade_block_for_nginx_131(lines_in):
+def attach_cache_mounts(lines_in):
+    if not lines_in:
+        return lines_in
+    first = lines_in[0]
+    upper_first = first.lstrip().upper()
+    if not upper_first.startswith("RUN ") or upper_first.startswith("RUN [") or "--mount=" in first:
+        return lines_in
+    joined = "\n".join(lines_in)
+    mounts = []
+    has_apt = bool(re.search(r"\bapt(?:-get)?\s+(?:update|install)\b", joined))
+    has_pip = bool(pip_cmd_re.search(joined))
+    if has_apt:
+        mounts.append("--mount=type=cache,target=/var/cache/apt,sharing=locked")
+        # Keep .deb cache intact inside BuildKit mount (mount is never committed to final image)
+        joined = re.sub(r"\s*&&\s*apt(?:-get)?\s+clean\b", "", joined)
+        lines_in = joined.splitlines()
+        first = lines_in[0]
+    if has_pip:
+        mounts.append("--mount=type=cache,target=/root/.cache/pip")
+    if not mounts:
+        return lines_in
+    mount_str = " ".join(mounts)
+    lines_in[0] = re.sub(r"^(\s*RUN\s+)", rf"\g<1>{mount_str} ", first, count=1, flags=re.I)
+    return lines_in
+
+
+def upgrade_block_for_latest_modules(lines_in, is_trixie_stage):
     text = "\n".join(lines_in)
+    # 1. Pin Nginx to latest 1.31.11 over HTTPS
     text = re.sub(
         r"((?:ARG|ENV)\s+NGINX_VERSION[=\s]+)[\"']?\d+\.\d+\.\d+[\"']?",
         rf"\g<1>{target_nginx}",
@@ -1303,12 +1348,22 @@ def upgrade_block_for_nginx_131(lines_in):
     text = re.sub(r"http://nginx\.org/download/", "https://nginx.org/download/", text)
     text = re.sub(r"\bnginx-\d+\.\d+\.\d+\b", f"nginx-{target_nginx}", text)
 
+    # 2. Upgrade legacy arut/nginx-rtmp-module v1.2.x tag downloads to master consistently
+    if legacy_rtmp_tags:
+        text = rtmp_old_tag_re.sub(r"\g<1>refs/heads/master.tar.gz", text)
+        for old_tag in legacy_rtmp_tags:
+            text = text.replace(f"nginx-rtmp-module-{old_tag}", "nginx-rtmp-module-master")
+
+    # 3. Debian 13 (Trixie) package transitions: PCRE2 + libssl3t64
     if "libpcre3-dev" in text and "libpcre2-dev" not in text:
         text = text.replace("libpcre3-dev", "libpcre3-dev libpcre2-dev")
+    if is_trixie_stage and re.search(r"\bapt(?:-get)?\b", text):
+        text = re.sub(r"\blibssl3\b", "libssl3t64", text)
 
+    # 4. GCC 14-safe flags for Nginx + nginx-rtmp-module
     if "./configure" in text:
         if "--with-cc-opt=" in text:
-            if "-Wno-error" not in text:
+            if "-Wno-incompatible-pointer-types" not in text:
                 text = re.sub(
                     r"--with-cc-opt=(['\"])([^'\"]*)\1",
                     rf'--with-cc-opt=\1\2 {safe_cc_flags}\1',
@@ -1320,12 +1375,10 @@ def upgrade_block_for_nginx_131(lines_in):
     text = re.sub(r"\bmake(\s+-j)", r"make -s\1", text)
     text = re.sub(r"\bmake(\s+install)\b", r"make -s\1", text)
     text = inject_fast_pip_flags(text)
-    return text.splitlines()
+    return attach_cache_mounts(text.splitlines())
 
 
-def emit_run_block(block_lines, joined_text):
-    # Split combined "RUN apt-get ... && pip3 install ..." into two cached layers
-    # so apt/python3-pip finishes and caches separately from PyPI downloads.
+def emit_run_block(block_lines, joined_text, is_trixie_stage):
     upper_j = joined_text.upper()
     if upper_j.startswith("RUN ") and not upper_j.startswith("RUN ["):
         m = pip_split_re.search(joined_text)
@@ -1334,16 +1387,26 @@ def emit_run_block(block_lines, joined_text):
             if re.search(r"\bapt(?:-get)?\b", before) and not re.search(r"[({;]|\b(?:if|for|while|case)\b", before):
                 part1 = before.strip()
                 part2 = "RUN " + joined_text[m.end():].strip()
-                return upgrade_block_for_nginx_131([part1]) + upgrade_block_for_nginx_131([part2])
-    return upgrade_block_for_nginx_131(block_lines)
+                return (
+                    upgrade_block_for_latest_modules([part1], is_trixie_stage)
+                    + upgrade_block_for_latest_modules([part2], is_trixie_stage)
+                )
+    return upgrade_block_for_latest_modules(block_lines, is_trixie_stage)
 
 
 out_lines = []
-injected_speedup = False
+is_trixie_stage = False
 
 for block in blocks:
     joined = " ".join(part.strip().rstrip("\\").strip() for part in block)
     upper_joined = joined.upper()
+
+    if upper_joined.startswith("FROM "):
+        is_trixie_stage = bool(re.search(r"\b(trixie|forky|sid)\b", joined, re.I))
+        out_lines.extend(block)
+        if not re.match(r"^FROM\s+scratch\b", joined, re.I):
+            out_lines.extend(speedup_lines)
+        continue
 
     if upper_joined.startswith("RUN ") and upgrade_re.search(joined):
         if not install_re.search(joined):
@@ -1351,13 +1414,10 @@ for block in blocks:
             continue
         else:
             cleaned = strip_chained_upgrade_re.sub("", joined)
-            out_lines.extend(emit_run_block([cleaned], cleaned))
+            out_lines.extend(emit_run_block([cleaned], cleaned, is_trixie_stage))
             continue
 
-    out_lines.extend(emit_run_block(block, joined))
-    if not injected_speedup and upper_joined.startswith("FROM "):
-        out_lines.extend(speedup_lines)
-        injected_speedup = True
+    out_lines.extend(emit_run_block(block, joined, is_trixie_stage))
 
 out_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 FAST_DF_EOF
@@ -1408,7 +1468,7 @@ remove_disconnection_protection_components() {
         if [ -n "$dp_containers" ]; then
             docker rm -v -f $dp_containers >/dev/null 2>&1 || true
         fi
-        # Remove only the final image tags so Docker BuildKit keeps heavy apt/Nginx layers cached.
+        # Remove only the final image tags so Docker BuildKit keeps heavy apt/Nginx/tarball caches.
         docker rmi -f cookie-rtmps-failover cookie-rtmps-obs >/dev/null 2>&1 || true
     fi
 
@@ -1425,34 +1485,44 @@ generate_ffmpeg_failover_bridge() {
     local BRIDGE_DIR="$SCRIPT_DIR/failover-bridge"
     mkdir -p "$BRIDGE_DIR" || return 1
 
-    # Multi-stage build: Nginx 1.31.11 + static nginx-rtmp-module & runtime apt packages
-    # are placed BEFORE COPY of bridge scripts so Docker BuildKit caches all slow layers.
+    # Multi-stage Debian 13 (Trixie) build: Nginx 1.31.11 + latest arut/nginx-rtmp-module (master)
+    # + FFmpeg 7.1 + Python 3.13 + OpenSSL 3.5 (libssl3t64).
+    # BuildKit cache mounts preserve apt packages & verified source tarballs with zero image bloat.
     cat << DOCKERFILE_EOF > "$BRIDGE_DIR/Dockerfile"
-FROM debian:bookworm-slim AS nginx-builder
+FROM ${DEBIAN_BASE_IMAGE} AS nginx-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG NGINX_VERSION=${NGINX_VERSION}
 ARG NGINX_SHA256=${NGINX_SHA256}
 
-RUN echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \\
-    && printf 'Acquire::ForceIPv4 "true";\\nAcquire::Languages "none";\\nAcquire::http::Timeout "15";\\nAcquire::Retries "2";\\nDpkg::Use-Pty "0";\\n' > /etc/apt/apt.conf.d/99fast \\
-    && echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf \\
-    && apt-get update -qq \\
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \\
+    && echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \\
+    && printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\\nAcquire::ForceIPv4 "true";\\nAcquire::Languages "none";\\nAcquire::http::Timeout "15";\\nAcquire::Retries "2";\\nDpkg::Use-Pty "0";\\n' > /etc/apt/apt.conf.d/99fast \\
+    && echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \\
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \\
+    apt-get update -qq \\
     && apt-get install -y -qq --no-install-recommends \\
         build-essential \\
         ca-certificates \\
         curl \\
         libpcre2-dev \\
         libssl-dev \\
-        zlib1g-dev \\
-    && rm -rf /var/lib/apt/lists/* \\
-    && mkdir -p /tmp/build/rtmp-mod \\
+        zlib1g-dev
+
+RUN --mount=type=cache,target=/tmp/dl-cache \\
+    mkdir -p /tmp/build/rtmp-mod \\
     && cd /tmp/build \\
-    && curl -4 -fsSL "https://nginx.org/download/nginx-\${NGINX_VERSION}.tar.gz" -o nginx.tar.gz \\
-    && echo "\${NGINX_SHA256}  nginx.tar.gz" | sha256sum -c - \\
-    && curl -4 -fsSL "https://github.com/arut/nginx-rtmp-module/archive/refs/heads/master.tar.gz" -o rtmp.tar.gz \\
-    && tar -xzf nginx.tar.gz \\
-    && tar -xzf rtmp.tar.gz --strip-components=1 -C /tmp/build/rtmp-mod \\
+    && if [ ! -f "/tmp/dl-cache/nginx-\${NGINX_VERSION}.tar.gz" ] || ! echo "\${NGINX_SHA256}  /tmp/dl-cache/nginx-\${NGINX_VERSION}.tar.gz" | sha256sum -c - >/dev/null 2>&1; then \\
+        curl -4 -fsSL "https://nginx.org/download/nginx-\${NGINX_VERSION}.tar.gz" -o "/tmp/dl-cache/nginx-\${NGINX_VERSION}.tar.gz"; \\
+    fi \\
+    && echo "\${NGINX_SHA256}  /tmp/dl-cache/nginx-\${NGINX_VERSION}.tar.gz" | sha256sum -c - \\
+    && if [ ! -s "/tmp/dl-cache/nginx-rtmp-master.tar.gz" ]; then \\
+        curl -4 -fsSL "https://github.com/arut/nginx-rtmp-module/archive/refs/heads/master.tar.gz" -o "/tmp/dl-cache/nginx-rtmp-master.tar.gz"; \\
+    fi \\
+    && tar -xzf "/tmp/dl-cache/nginx-\${NGINX_VERSION}.tar.gz" \\
+    && tar -xzf "/tmp/dl-cache/nginx-rtmp-master.tar.gz" --strip-components=1 -C /tmp/build/rtmp-mod \\
     && cd "nginx-\${NGINX_VERSION}" \\
     && ./configure \\
         --prefix=/etc/nginx \\
@@ -1468,32 +1538,34 @@ RUN echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \\
         --http-uwsgi-temp-path=/tmp/nginx_uwsgi_temp \\
         --http-scgi-temp-path=/tmp/nginx_scgi_temp \\
         --with-http_ssl_module \\
-        --with-cc-opt="-O2 -Wno-error -Wno-implicit-fallthrough -Wno-cast-function-type" \\
+        --with-cc-opt="-O2 -Wno-error -Wno-implicit-fallthrough -Wno-cast-function-type -Wno-incompatible-pointer-types -Wno-int-conversion -Wno-calloc-transposed-args" \\
         --add-module=/tmp/build/rtmp-mod \\
     && make -s -j"\$(nproc)" \\
     && make -s install \\
     && rm -rf /tmp/build
 
-FROM debian:bookworm-slim
+FROM ${DEBIAN_BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1
 
-RUN echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \\
-    && printf 'Acquire::ForceIPv4 "true";\\nAcquire::Languages "none";\\nAcquire::http::Timeout "15";\\nAcquire::Retries "2";\\nDpkg::Use-Pty "0";\\n' > /etc/apt/apt.conf.d/99fast \\
-    && echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf \\
-    && apt-get update -qq \\
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \\
+    && echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \\
+    && printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\\nAcquire::ForceIPv4 "true";\\nAcquire::Languages "none";\\nAcquire::http::Timeout "15";\\nAcquire::Retries "2";\\nDpkg::Use-Pty "0";\\n' > /etc/apt/apt.conf.d/99fast \\
+    && echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \\
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \\
+    apt-get update -qq \\
     && apt-get install -y -qq --no-install-recommends \\
         ca-certificates \\
         curl \\
         ffmpeg \\
         libpcre2-8-0 \\
-        libssl3 \\
+        libssl3t64 \\
         procps \\
         python3 \\
         zlib1g \\
-    && mkdir -p /var/log/nginx /etc/nginx/conf.d /tmp/nginx_client_temp /tmp/nginx_proxy_temp /tmp/nginx_fastcgi_temp /tmp/nginx_uwsgi_temp /tmp/nginx_scgi_temp \\
-    && apt-get clean \\
-    && rm -rf /var/lib/apt/lists/*
+    && mkdir -p /var/log/nginx /etc/nginx/conf.d /tmp/nginx_client_temp /tmp/nginx_proxy_temp /tmp/nginx_fastcgi_temp /tmp/nginx_uwsgi_temp /tmp/nginx_scgi_temp
 
 COPY --from=nginx-builder /usr/sbin/nginx /usr/sbin/nginx
 COPY --from=nginx-builder /etc/nginx /etc/nginx
@@ -2523,9 +2595,10 @@ if [ "$(cat "$STAMP" 2>/dev/null || true)" != "$SIG" ] || ! validate_clip "$BRB"
     W=${RES%x*}
     H=${RES#*x}
     GOP=$((10#$FPS * 2))
+    # Modern FFmpeg 7.1+ flag (-fps_mode cfr replaces deprecated/removed -vsync cfr)
     ffmpeg -nostdin -y -hide_banner -loglevel error -xerror -i "$RAW_INPUT" "${AUDIO[@]}" \
         -vf "scale=$W:$H:force_original_aspect_ratio=decrease,pad=$W:$H:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=$FPS" \
-        -vsync cfr -r "$FPS" \
+        -fps_mode cfr -r "$FPS" \
         -c:v libx264 -preset veryfast -profile:v main -pix_fmt yuv420p -bf 0 \
         -x264-params repeat-headers=1:open-gop=0:scenecut=0 \
         -flags +cgop -b:v 2500k -maxrate 2500k -bufsize 5000k -g "$GOP" -keyint_min "$GOP" -sc_threshold 0 \
@@ -2843,8 +2916,8 @@ apply_protection_bridge() {
     ff_hash=$(compute_build_hash "$SCRIPT_DIR/failover-bridge")
     old_hash=$(docker image inspect -f '{{index .Config.Labels "cookie.failover.hash"}}' "$bridge" 2>/dev/null || true)
     if [ "${FORCE_REBUILD:-0}" = 1 ] || [ "${FORCE_FAILOVER_REBUILD:-0}" = 1 ] || [ -z "$ff_hash" ] || [ "$ff_hash" != "$old_hash" ]; then
-        echo -e "${GREEN}Building fresh Disconnection Protection image (Nginx ${NGINX_VERSION}, using cached Docker layers)...${NC}"
-        DOCKER_BUILDKIT=1 docker build "${build_net_args[@]}" --label "cookie.failover.hash=$ff_hash" \
+        echo -e "${GREEN}Building fresh Disconnection Protection image (${DEBIAN_BASE_IMAGE} + Nginx ${NGINX_VERSION}, using cached BuildKit layers)...${NC}"
+        DOCKER_BUILDKIT=1 docker build "${build_net_args[@]}" --label "cookie.failover.hash=$ff_hash" --label "cookie.nginx.version=${NGINX_VERSION}" \
             -t "$bridge" "$SCRIPT_DIR/failover-bridge" || return 1
     fi
     if [ "$(uname -s)" != Linux ]; then
@@ -2884,7 +2957,7 @@ apply_protection_bridge() {
                docker exec "$new_id" curl -fsS --max-time 2 http://127.0.0.1:8090/stat >/dev/null 2>&1 &&
                python3 -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1).close()' "$PORT_RTMP" 2>/dev/null; then
                 [ -z "$previous" ] || docker rm "$previous" >/dev/null
-                echo "Protection ready on port $PORT_RTMP (Nginx ${NGINX_VERSION}). BRB timeout ${CLOUD_BRB_TIMEOUT}s."
+                echo "Protection ready on port $PORT_RTMP (Nginx ${NGINX_VERSION}, ${DEBIAN_BASE_IMAGE}). BRB timeout ${CLOUD_BRB_TIMEOUT}s."
                 return 0
             fi
             sleep 1
@@ -2940,7 +3013,7 @@ run_full_integration_tests() {
     fi
 
     # 1. Core CookieRTMPS Relay Container Checks
-    echo -e "${CYAN}--- 1. Core RTMP/RTMPS Relay & Nginx ${NGINX_VERSION} Checks ---${NC}"
+    echo -e "${CYAN}--- 1. Core RTMP/RTMPS Relay & Module Version Checks ---${NC}"
     if docker ps --format '{{.Names}}' | grep -qx "cookie-rtmps"; then
         record_pass "Container 'cookie-rtmps' is running."
     else
@@ -2975,7 +3048,9 @@ run_full_integration_tests() {
     fi
 
     if docker exec cookie-rtmps pgrep -f "stunnel" >/dev/null 2>&1; then
-        record_pass "Stunnel RTMPS TLS bridge is running."
+        local STUNNEL_VER
+        STUNNEL_VER=$(docker exec cookie-rtmps sh -c '(stunnel4 -version 2>&1 || stunnel -version 2>&1) | head -n 1' 2>/dev/null || true)
+        record_pass "Stunnel RTMPS TLS bridge is running (${STUNNEL_VER:-active})."
     else
         record_warn "Stunnel process not active (normal if only plain rtmp:// targets are configured)."
     fi
@@ -3177,17 +3252,19 @@ PY_WL_VERIFY
 
     # 3. Disconnection Protection Mode Verification
     if [ "$NOALBS_ENABLED" == "true" ]; then
-        echo -e "${CYAN}--- 3. Zero-Transcode FFmpeg Failover & Audio Checks ---${NC}"
+        echo -e "${CYAN}--- 3. Zero-Transcode FFmpeg Failover & Module Checks ---${NC}"
         if docker ps --format '{{.Names}}' | grep -qx "cookie-rtmps-failover"; then
             record_pass "Container 'cookie-rtmps-failover' is running."
         else
             record_fail "Container 'cookie-rtmps-failover' is NOT running."
         fi
 
-        local BRIDGE_NGINX_VER
+        local BRIDGE_NGINX_VER BRIDGE_FFMPEG_VER BRIDGE_PY_VER
         BRIDGE_NGINX_VER=$(docker exec cookie-rtmps-failover nginx -v 2>&1 || true)
+        BRIDGE_FFMPEG_VER=$(docker exec cookie-rtmps-failover sh -c 'ffmpeg -version 2>/dev/null | head -n 1 | awk "{print \$3}"' || true)
+        BRIDGE_PY_VER=$(docker exec cookie-rtmps-failover python3 --version 2>&1 || true)
         if [[ "$BRIDGE_NGINX_VER" == *"${NGINX_VERSION}"* ]]; then
-            record_pass "Failover bridge Nginx version verified: ${BRIDGE_NGINX_VER}."
+            record_pass "Failover bridge stack verified: ${BRIDGE_NGINX_VER} | FFmpeg ${BRIDGE_FFMPEG_VER:-?} | ${BRIDGE_PY_VER:-?}."
         else
             record_fail "Failover bridge Nginx version is '${BRIDGE_NGINX_VER:-unknown}' (expected ${NGINX_VERSION})."
         fi
@@ -3237,11 +3314,12 @@ s.close()
             grep -Fq "15000000" /opt/failover-bridge/failover_controller.py &&
             grep -Fq "\"0:a:0\"" /opt/failover-bridge/failover_controller.py &&
             grep -Fq "anullsrc=" /opt/failover-bridge/failover_controller.py &&
+            grep -Fq -- "-fps_mode cfr" /opt/failover-bridge/entrypoint.sh &&
             ! grep -v "^[[:space:]]*#" /opt/failover-bridge/failover_controller.py | grep -Fq "h264_mp4toannexb"
         ' 2>/dev/null; then
-            record_pass "YouTube-resilient ingest, 15s stall tolerance, strict AAC mapping & native AVCC verified."
+            record_pass "YouTube-resilient ingest, FFmpeg 7.1 flags (-fps_mode cfr), strict AAC mapping & native AVCC verified."
         else
-            record_fail "Failover bridge is missing YouTube stability config (rebuild via Menu 9)."
+            record_fail "Failover bridge is missing updated module config (rebuild via Menu 9)."
         fi
 
         if docker exec cookie-rtmps-failover curl -fsS http://127.0.0.1:8090/stat >/dev/null 2>&1; then
@@ -3501,7 +3579,7 @@ build_and_run() {
     fi
 
     if ! verify_nginx_131_compatibility; then
-        echo -e "${RED}Nginx ${NGINX_VERSION} compatibility check found breaking issues above. Aborting build.${NC}"
+        echo -e "${RED}Pre-build compatibility check found breaking issues above. Aborting build.${NC}"
         echo -e "Press Enter to return to menu..."
         read -r
         return 1
@@ -3516,7 +3594,7 @@ build_and_run() {
         fi
     fi
 
-    # Build CookieRTMPS image using optimized Dockerfile upgraded to Nginx 1.31.11
+    # Build CookieRTMPS image using optimized Dockerfile upgraded to Nginx 1.31.11 + BuildKit cache mounts
     local FAST_DOCKERFILE="/tmp/cookie-rtmps.Dockerfile.fast"
     local RELAY_BUILD_DF="$SCRIPT_DIR/Dockerfile"
     if generate_fast_relay_dockerfile "$FAST_DOCKERFILE"; then
@@ -3535,7 +3613,7 @@ build_and_run() {
     if [ "${FORCE_REBUILD:-0}" != "1" ] && [ -n "$RELAY_HASH" ] && [ "$EXISTING_RELAY_HASH" == "$RELAY_HASH" ]; then
         echo -e "${GREEN}CookieRTMPS Docker image (Nginx ${NGINX_VERSION}) is already up to date (using cached image).${NC}"
     else
-        echo -e "${GREEN}Building CookieRTMPS Docker Image (Nginx ${NGINX_VERSION}, fast cached build)...${NC}"
+        echo -e "${GREEN}Building CookieRTMPS Docker Image (Nginx ${NGINX_VERSION}, fast BuildKit cached build)...${NC}"
         if ! DOCKER_BUILDKIT=1 docker build "${BUILD_NET_ARGS[@]}" --label "cookie.build.hash=${RELAY_HASH}" --label "cookie.nginx.version=${NGINX_VERSION}" -f "$RELAY_BUILD_DF" -t cookie-rtmps .; then
             rm -f "$FAST_DOCKERFILE"
             echo -e "${RED}Failed to build CookieRTMPS Docker image.${NC}"
@@ -3620,7 +3698,7 @@ build_and_run() {
     fi
 
     local DISPLAY_HOST=${SERVER_DOMAIN:-$(get_server_ip)}
-    echo -e "${GREEN}Server is running! (Nginx ${NGINX_VERSION})${NC}"
+    echo -e "${GREEN}Server is running! (Nginx ${NGINX_VERSION} | ${DEBIAN_BASE_IMAGE})${NC}"
     echo -e "You can stream to: rtmp://${DISPLAY_HOST}:${PORT_RTMP}/${APP_NAME}"
     echo -e "Vertical stream:  rtmp://${DISPLAY_HOST}:${PORT_RTMP}/vertical"
     [ -n "$YOUTUBE_KEY" ] && echo -e "YouTube Stability: Dual-Ingest Backup=${YOUTUBE_DUAL_PUSH} | push_reconnect=1s | timeout=60s | max_message=16M"
@@ -3795,7 +3873,7 @@ while true; do
     DISPLAY_HOST=${SERVER_DOMAIN:-$SERVER_IP}
     echo -e "${GREEN}=====================================${NC}"
     echo -e "${GREEN}     CookieRTMPS Quick Installer      ${NC}"
-    echo -e "${GREEN}        (Nginx ${NGINX_VERSION} Ready)        ${NC}"
+    echo -e "${GREEN}   (Nginx ${NGINX_VERSION} | Debian 13 Ready)  ${NC}"
     echo -e "${GREEN}=====================================${NC}"
     echo -e "${YELLOW}Quick Reference:${NC}"
     echo -e "  RTMP Ingest:     rtmp://${DISPLAY_HOST}:${PORT_RTMP}/${APP_NAME}"
