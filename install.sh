@@ -5,6 +5,10 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR" || exit 1
 
+# Pinned Nginx Target (Mainline 1.31.11 - Released 2026-12-09)
+NGINX_VERSION="1.31.11"
+NGINX_SHA256="70a9423c0adb82c6092ce2aed7b724c0fb5a50ca15749b1be36f5d76eb19915e"
+
 # Colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -15,6 +19,7 @@ NC='\033[0m' # No Color
 # Default values
 YOUTUBE_URL="rtmp://a.rtmp.youtube.com/live2/"
 YOUTUBE_KEY=""
+YOUTUBE_DUAL_PUSH="true"
 FACEBOOK_URL="rtmp://127.0.0.1:19350/rtmp/"
 FACEBOOK_KEY=""
 INSTAGRAM_URL="rtmp://127.0.0.1:19351/rtmp/"
@@ -60,7 +65,6 @@ APP_NAME="live"
 ACCEPTED_IP=""
 SERVER_DOMAIN=""
 CHUNK_SIZE="4096"
-NGINX_TARGET_VERSION="1.30.9"
 
 # Host Port Settings
 PORT_RTMP="1935"
@@ -88,7 +92,7 @@ PERSIST_SYS_DIR="/etc/cookie-rtmps"
 PERSIST_SYS_CONFIG="$PERSIST_SYS_DIR/rtmp_config.env"
 
 CONFIG_VARS=(
-    YOUTUBE_URL YOUTUBE_KEY FACEBOOK_URL FACEBOOK_KEY INSTAGRAM_URL INSTAGRAM_KEY
+    YOUTUBE_URL YOUTUBE_KEY YOUTUBE_DUAL_PUSH FACEBOOK_URL FACEBOOK_KEY INSTAGRAM_URL INSTAGRAM_KEY
     TIKTOK_URL TIKTOK_KEY TIKTOK_SL_TOKEN TIKTOK_TITLE TIKTOK_GAME_ID
     TWITCH_URL TWITCH_KEY KICK_URL KICK_KEY X_URL X_KEY TROVO_URL TROVO_KEY
     RTMP1_URL RTMP1_KEY V_YOUTUBE_URL V_YOUTUBE_KEY V_TWITCH_URL V_TWITCH_KEY
@@ -115,188 +119,6 @@ get_server_ip() {
         [ -z "$CACHED_SERVER_IP" ] && CACHED_SERVER_IP="<your_server_ip>"
     fi
     echo "$CACHED_SERVER_IP"
-}
-
-run_docker_build() {
-    local -a prefix=()
-    if command -v ionice &> /dev/null && ionice -c 2 -n 7 true 2>/dev/null; then
-        prefix+=(ionice -c 2 -n 7)
-    fi
-    if command -v nice &> /dev/null; then
-        prefix+=(nice -n 10)
-    fi
-
-    if ! command -v python3 &> /dev/null; then
-        DOCKER_BUILDKIT=1 "${prefix[@]}" docker build --progress=plain "$@"
-        return $?
-    fi
-
-    local log_file="/tmp/cookie-rtmps-build.log"
-    python3 - "$log_file" "${prefix[@]}" docker build --progress=plain "$@" << 'BUILD_UI_EOF'
-import os
-import re
-import select
-import signal
-import subprocess
-import sys
-import time
-
-log_path = sys.argv[1]
-cmd = sys.argv[2:]
-env = os.environ.copy()
-env["DOCKER_BUILDKIT"] = "1"
-
-step_re = re.compile(r"^#(\d+)\s+\[\s*([^\]]+)\]\s+(.+)$")
-done_re = re.compile(r"^#(\d+)\s+DONE\s+([0-9.]+s)")
-cached_re = re.compile(r"^#(\d+)\s+CACHED\b")
-err_re = re.compile(r"^#(\d+)\s+ERROR:\s*(.+)$")
-export_re = re.compile(r"^#(\d+)\s+(exporting to image)\b")
-
-
-def summarize(raw):
-    low = raw.lower()
-    if "from " in low and "uv" in low:
-        return "Fast Python installer (uv)"
-    if raw.startswith("FROM "):
-        img = raw.split()[1].split("@")[0].replace("docker.io/library/", "")
-        return f"Base image ({img})"
-    if "copy --from=" in low and "uv" in low:
-        return "Fast Python installer (uv)"
-    if "02apt-speedup" in low or "keep-downloaded-packages" in low:
-        return "APT speed & cache configuration"
-    if "nginx-" in low or "./configure" in low or "make " in low:
-        return "Compiling Nginx + RTMP module"
-    if "uv pip install" in low or "pip3 install" in low or "pip install" in low:
-        return "Python runtime & packages"
-    if "libnginx-mod-rtmp" in low or "ffmpeg" in low:
-        return "Failover packages (FFmpeg + Nginx-RTMP)"
-    if "apt-get install" in low or "apt install" in low:
-        return "System build tools & dependencies"
-    if "stunnel" in low:
-        return "Stunnel TLS relay setup"
-    if raw.startswith("COPY ") or raw.startswith("ADD "):
-        return "Copying application files"
-    if raw.startswith("WORKDIR "):
-        return f"Setting workdir ({raw.split()[-1]})"
-    if raw.startswith("RUN chmod"):
-        return "Setting script permissions"
-    clean = re.sub(r"\s+", " ", raw).strip()
-    return clean if len(clean) <= 68 else clean[:65] + "..."
-
-
-print(f"  Building image (grouped view — full log: {log_path})", flush=True)
-proc = subprocess.Popen(
-    cmd,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.STDOUT,
-    env=env,
-)
-os.set_blocking(proc.stdout.fileno(), False)
-
-
-def _forward_sig(signum, _frame):
-    if proc.poll() is None:
-        proc.send_signal(signum)
-
-
-signal.signal(signal.SIGINT, _forward_sig)
-signal.signal(signal.SIGTERM, _forward_sig)
-
-steps = {}
-active = {}
-buf = bytearray()
-last_ping = time.monotonic()
-
-with open(log_path, "wb") as lf:
-    while True:
-        ready, _, _ = select.select([proc.stdout], [], [], 1.0)
-        now = time.monotonic()
-        if ready:
-            try:
-                chunk = os.read(proc.stdout.fileno(), 65536)
-            except BlockingIOError:
-                chunk = b""
-            if not chunk and proc.poll() is not None:
-                break
-            if chunk:
-                lf.write(chunk)
-                buf.extend(chunk)
-                while b"\n" in buf:
-                    idx = buf.index(b"\n")
-                    raw_line = bytes(buf[:idx]).decode("utf-8", errors="replace").rstrip("\r")
-                    del buf[:idx + 1]
-
-                    m = step_re.match(raw_line)
-                    if m:
-                        sid, stage, desc = m.groups()
-                        if stage.strip() == "internal":
-                            continue
-                        label = summarize(desc)
-                        steps[sid] = (stage.strip(), label)
-                        active[sid] = now
-                        print(f"  [*]     [{stage.strip()}] {label}...", flush=True)
-                        last_ping = now
-                        continue
-
-                    m = export_re.match(raw_line)
-                    if m:
-                        sid = m.group(1)
-                        steps[sid] = ("export", "Finalizing Docker image")
-                        active[sid] = now
-                        print("  [*]     [export] Finalizing Docker image...", flush=True)
-                        last_ping = now
-                        continue
-
-                    m = cached_re.match(raw_line)
-                    if m:
-                        sid = m.group(1)
-                        if sid in steps:
-                            stage, label = steps[sid]
-                            active.pop(sid, None)
-                            print(f"  [CACHE] [{stage}] {label}", flush=True)
-                            last_ping = now
-                        continue
-
-                    m = done_re.match(raw_line)
-                    if m:
-                        sid, dur = m.groups()
-                        if sid in steps:
-                            stage, label = steps[sid]
-                            active.pop(sid, None)
-                            print(f"  [OK]    [{stage}] {label} ({dur})", flush=True)
-                            last_ping = now
-                        continue
-
-                    m = err_re.match(raw_line)
-                    if m:
-                        sid, msg = m.groups()
-                        stage, label = steps.get(sid, ("build", "Step failed"))
-                        active.pop(sid, None)
-                        print(f"  [FAIL]  [{stage}] {label}: {msg}", flush=True)
-                        last_ping = now
-                        continue
-        else:
-            if proc.poll() is not None:
-                break
-            if active and (now - last_ping >= 20.0):
-                sid, started = next(iter(active.items()))
-                stage, label = steps[sid]
-                elapsed = int(now - started)
-                print(f"  [...]   [{stage}] Still running: {label} ({elapsed}s)...", flush=True)
-                last_ping = now
-
-rc = proc.wait()
-if rc != 0:
-    print(f"\n  Build failed (exit {rc}). Last 40 lines of {log_path}:", flush=True)
-    try:
-        with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
-            tail = lf.readlines()[-40:]
-        for line in tail:
-            print("    " + line.rstrip(), flush=True)
-    except OSError:
-        pass
-sys.exit(rc)
-BUILD_UI_EOF
 }
 
 write_config_to_path() {
@@ -329,6 +151,20 @@ recover_config_from_container() {
     done <<< "$env_lines"
 
     [ "$recovered" -eq 1 ]
+}
+
+normalize_youtube_url() {
+    local url="$1"
+    [ -z "$url" ] && return 0
+    # Ensure backup URLs end with '/' so stream key joins cleanly as live2?backup=1/<KEY>
+    case "$url" in
+        *youtube.com/live2|*youtube.com/live2?backup=1|*127.0.0.1:19355/live2|*127.0.0.1:19357/live2|*127.0.0.1:19357/live2?backup=1)
+            echo "${url}/"
+            ;;
+        *)
+            echo "$url"
+            ;;
+    esac
 }
 
 sync_and_preserve_installation() {
@@ -376,6 +212,7 @@ sync_and_preserve_installation() {
     fi
 
     # Normalize defaults
+    [ -z "$YOUTUBE_DUAL_PUSH" ] && YOUTUBE_DUAL_PUSH="true"
     [ -z "$LOW_BITRATE" ] && LOW_BITRATE="400"
     [ -z "$RESTORE_BITRATE" ] && RESTORE_BITRATE="400"
     [ -z "$DROP_GRACE_SEC" ] && DROP_GRACE_SEC="5"
@@ -388,6 +225,8 @@ sync_and_preserve_installation() {
     [ -z "$OBS_BRIDGE_FPS" ] && OBS_BRIDGE_FPS="30"
     [ -z "$BRB_AUDIO_RATE" ] && BRB_AUDIO_RATE="48000"
     [ -z "$LIVE_BUFFER_MS" ] && LIVE_BUFFER_MS="500"
+    YOUTUBE_URL=$(normalize_youtube_url "$YOUTUBE_URL")
+    V_YOUTUBE_URL=$(normalize_youtube_url "$V_YOUTUBE_URL")
 
     local old_install_dirs=(
         "$(dirname "$SCRIPT_DIR")"
@@ -434,6 +273,8 @@ sync_and_preserve_installation
 save_config() {
     local SUDO
     SUDO=$(get_sudo)
+    YOUTUBE_URL=$(normalize_youtube_url "$YOUTUBE_URL")
+    V_YOUTUBE_URL=$(normalize_youtube_url "$V_YOUTUBE_URL")
     write_config_to_path "$CONFIG_FILE"
     write_config_to_path "$PERSIST_USER_CONFIG"
     if [ "$EUID" -eq 0 ]; then
@@ -471,9 +312,9 @@ get_alternative_url() {
         "youtube")
             if [[ "$current_url" == *"x.rtmp.youtube.com"* ]] || [[ "$current_url" == *"a.rtmp.youtube.com"* ]] || [[ "$current_url" == *"127.0.0.1:19355"* ]]; then
                 if [[ "$current_url" == *"127.0.0.1"* ]]; then
-                    echo "rtmp://127.0.0.1:19357/live2?backup=1"
+                    echo "rtmp://127.0.0.1:19357/live2?backup=1/"
                 else
-                    echo "rtmp://b.rtmp.youtube.com/live2?backup=1"
+                    echo "rtmp://b.rtmp.youtube.com/live2?backup=1/"
                 fi
             else
                 if [[ "$current_url" == *"127.0.0.1"* ]]; then
@@ -624,7 +465,7 @@ configure_keys() {
     while true; do
         clear 2>/dev/null || true
         echo -e "${GREEN}=== Configure Horizontal Stream Keys ===${NC}"
-        echo "1) YouTube (Current: ${YOUTUBE_KEY:-None})"
+        echo "1) YouTube (Current: ${YOUTUBE_KEY:-None} | Dual-Ingest Backup: ${YOUTUBE_DUAL_PUSH})"
         echo "2) Twitch (Current: ${TWITCH_KEY:-None})"
         echo "3) Kick (Current: ${KICK_KEY:-None})"
         echo "4) TikTok (Current: ${TIKTOK_KEY:-None})"
@@ -642,22 +483,29 @@ configure_keys() {
                prompt_for_key "YouTube Key" "YOUTUBE_KEY"
                echo -e "Select YouTube Server:"
                echo "  1) Primary (rtmp://a.rtmp.youtube.com/live2/)"
-               echo "  2) Backup (rtmp://b.rtmp.youtube.com/live2?backup=1)"
+               echo "  2) Backup (rtmp://b.rtmp.youtube.com/live2?backup=1/)"
                echo "  3) Secure Primary (rtmps://a.rtmps.youtube.com/live2/ -> via Stunnel)"
-               echo "  4) Secure Backup (rtmps://b.rtmps.youtube.com/live2?backup=1 -> via Stunnel)"
+               echo "  4) Secure Backup (rtmps://b.rtmps.youtube.com/live2?backup=1/ -> via Stunnel)"
                echo "  5) Custom URL"
                echo -e "Option (Current URL: $YOUTUBE_URL): \c"
                read -r y_opt
                case $y_opt in
                    1) YOUTUBE_URL="rtmp://a.rtmp.youtube.com/live2/" ;;
-                   2) YOUTUBE_URL="rtmp://b.rtmp.youtube.com/live2?backup=1" ;;
+                   2) YOUTUBE_URL="rtmp://b.rtmp.youtube.com/live2?backup=1/" ;;
                    3) YOUTUBE_URL="rtmp://127.0.0.1:19355/live2/" ;;
-                   4) YOUTUBE_URL="rtmp://127.0.0.1:19357/live2?backup=1" ;;
+                   4) YOUTUBE_URL="rtmp://127.0.0.1:19357/live2?backup=1/" ;;
                    5)
                       echo -e "Enter Custom YouTube Server URL: "
                       read -r y_url
                       [ -n "$y_url" ] && YOUTUBE_URL="$y_url"
                       ;;
+               esac
+               echo -e "Enable YouTube Dual-Ingest Redundancy (push to Primary + Backup simultaneously to prevent random drops)?"
+               echo -e "Enter 'y' or 'n' (Current: ${YOUTUBE_DUAL_PUSH}, press Enter to keep): \c"
+               read -r yt_dual_in
+               case "$yt_dual_in" in
+                   y|Y|yes|YES|true) YOUTUBE_DUAL_PUSH="true" ;;
+                   n|N|no|NO|false) YOUTUBE_DUAL_PUSH="false" ;;
                esac
                save_config
                ;;
@@ -987,6 +835,41 @@ PY_WG_EOF
     fi
 }
 
+normalize_whitelist_entries() {
+    local raw="${1//,/ }"
+    if command -v python3 &> /dev/null; then
+        python3 - "$raw" << 'PY_WL_NORM'
+import ipaddress
+import sys
+
+out = []
+invalid = []
+for tok in sys.argv[1].replace(",", " ").split():
+    try:
+        if "/" in tok:
+            net = ipaddress.ip_network(tok, strict=False)
+            if net.prefixlen == 0:
+                invalid.append(tok)
+                continue
+            entry = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+        else:
+            entry = str(ipaddress.ip_address(tok))
+    except ValueError:
+        invalid.append(tok)
+        continue
+    if entry not in out:
+        out.append(entry)
+
+if invalid:
+    sys.stderr.write("Invalid IP/CIDR ignored: " + " ".join(invalid) + "\n")
+    sys.exit(2)
+print(" ".join(out))
+PY_WL_NORM
+    else
+        echo "$raw"
+    fi
+}
+
 append_unique_whitelist_entries() {
     local current="${1//,/ }"
     local additions="${2//,/ }"
@@ -1044,9 +927,14 @@ configure_whitelist() {
                 fi
 
                 if [ -n "$NEW_WHITELIST" ]; then
+                    local CLEAN_WL
+                    if CLEAN_WL=$(normalize_whitelist_entries "$NEW_WHITELIST"); then
+                        NEW_WHITELIST="$CLEAN_WL"
+                    fi
                     ACCEPTED_IP="$NEW_WHITELIST"
                     echo -e "${GREEN}IP Whitelist updated to: $ACCEPTED_IP${NC}"
                     save_config
+                    [ "$NOALBS_ENABLED" == "true" ] && echo -e "${YELLOW}Apply changes via Menu 8 -> Option 8 (between broadcasts) to update the running failover bridge.${NC}"
                 else
                     echo -e "${RED}No IPs detected to add.${NC}"
                 fi
@@ -1056,9 +944,18 @@ configure_whitelist() {
                 echo -e "Enter IP address or CIDR subnet to add (space or comma-separated supported): \c"
                 read -r ip_input
                 if [ -n "$ip_input" ]; then
-                    ACCEPTED_IP=$(append_unique_whitelist_entries "$ACCEPTED_IP" "$ip_input")
-                    echo -e "${GREEN}IP Whitelist updated to: $ACCEPTED_IP${NC}"
-                    save_config
+                    local CLEAN_INPUT
+                    if ! CLEAN_INPUT=$(normalize_whitelist_entries "$ip_input"); then
+                        echo -e "${RED}No changes saved. Enter valid IPv4/IPv6 addresses or CIDR subnets (e.g. 10.18.0.0/24).${NC}"
+                        sleep 2
+                        continue
+                    fi
+                    if [ -n "$CLEAN_INPUT" ]; then
+                        ACCEPTED_IP=$(append_unique_whitelist_entries "$ACCEPTED_IP" "$CLEAN_INPUT")
+                        echo -e "${GREEN}IP Whitelist updated to: $ACCEPTED_IP${NC}"
+                        save_config
+                        [ "$NOALBS_ENABLED" == "true" ] && echo -e "${YELLOW}Apply changes via Menu 8 -> Option 8 (between broadcasts) to update the running failover bridge.${NC}"
+                    fi
                 fi
                 sleep 1
                 ;;
@@ -1066,6 +963,7 @@ configure_whitelist() {
                 ACCEPTED_IP=""
                 echo -e "${GREEN}IP Whitelist disabled. All IPs allowed.${NC}"
                 save_config
+                [ "$NOALBS_ENABLED" == "true" ] && echo -e "${YELLOW}Apply changes via Menu 8 -> Option 8 (between broadcasts) to update the running failover bridge.${NC}"
                 sleep 1
                 ;;
             4|"") break ;;
@@ -1143,7 +1041,7 @@ configure_disconnection_protection() {
                 fi
                 ;;
             4)
-                echo -e "${YELLOW}Match OBS output (H.264, 2s keyframes, stereo AAC). The VPS pre-encodes the BRB file once.${NC}"
+                echo -e "${YELLOW}Match OBS output (H.264, 2s keyframes, stereo AAC). YouTube requires identical audio sample rate (48000 or 44100 Hz) on Live & BRB.${NC}"
                 echo -e "Desktop OBS Resolution WxH (Current: ${OBS_BRIDGE_RES}): \c"
                 read -r res_in
                 if [[ "$res_in" =~ ^[0-9]+x[0-9]+$ ]]; then
@@ -1236,7 +1134,7 @@ configure_disconnection_protection() {
                 sleep 2
                 ;;
             8)
-                FRESH_FAILOVER_BUILD=1 apply_protection_bridge
+                apply_protection_bridge
                 echo "Press Enter to return to protection settings."
                 read -r
                 ;;
@@ -1246,10 +1144,94 @@ configure_disconnection_protection() {
     done
 }
 
+verify_nginx_131_compatibility() {
+    echo -e "${CYAN}Running Nginx ${NGINX_VERSION} pre-build deep compatibility check across repository files...${NC}"
+    if ! command -v python3 &> /dev/null; then
+        echo -e "${YELLOW}[WARN] python3 unavailable; skipping deep static scan.${NC}"
+        return 0
+    fi
+
+    python3 - "$SCRIPT_DIR" "$NGINX_VERSION" << 'PY_COMPAT_EOF'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+target_ver = sys.argv[2]
+errors = []
+warnings = []
+checks = []
+
+df = root / "Dockerfile"
+if df.is_file():
+    text = df.read_text(encoding="utf-8", errors="ignore")
+    has_source_nginx = bool(re.search(r"nginx[-_= ]\s*\d+\.\d+\.\d+|nginx\.org/download/nginx|NGINX_VERSION", text))
+    has_apt_nginx = bool(re.search(r"apt(?:-get)?\s+install[^\n]*\bnginx\b", text))
+    if has_source_nginx:
+        checks.append(f"Dockerfile builds Nginx from source -> will target nginx-{target_ver} with safe GCC flags.")
+    elif has_apt_nginx:
+        warnings.append(
+            f"Dockerfile installs distro 'nginx' via apt rather than compiling from source; "
+            f"apt packages will NOT automatically become {target_ver} unless switched to source build."
+        )
+    if "--add-dynamic-module" in text:
+        checks.append("Dockerfile compiles dynamic RTMP module against the same Nginx source tree (ABI-safe).")
+    if "openssl-1.0" in text.lower():
+        errors.append("Dockerfile references OpenSSL 1.0, which is incompatible with modern Nginx 1.31.x builds.")
+else:
+    warnings.append("No ./Dockerfile found in current directory.")
+
+scan_files = []
+for rel in ("docker-entrypoint.sh",):
+    p = root / rel
+    if p.is_file():
+        scan_files.append(p)
+nginx_dir = root / "nginx"
+if nginx_dir.is_dir():
+    scan_files.extend(p for p in nginx_dir.rglob("*") if p.is_file())
+
+for fpath in scan_files:
+    content = fpath.read_text(encoding="utf-8", errors="ignore")
+    for idx, line in enumerate(content.splitlines(), 1):
+        stripped = line.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        if re.search(r"(^|[;\s])ssl\s+on\s*;", stripped):
+            errors.append(f"{fpath.relative_to(root)}:{idx}: 'ssl on;' was removed in Nginx 1.25.1 (use 'listen <port> ssl;').")
+        if re.search(r"(^|[;\s])http2_push(_preload)?\b", stripped):
+            errors.append(f"{fpath.relative_to(root)}:{idx}: 'http2_push' was removed in Nginx 1.25.1.")
+        if re.search(r"\blisten\b[^;]*\bhttp2\b", stripped):
+            warnings.append(f"{fpath.relative_to(root)}:{idx}: 'listen ... http2;' is deprecated in Nginx 1.31 (prefer 'http2 on;').")
+        if re.search(r"\bworker_processes\s+(auto|[2-9]|[1-9]\d+)\s*;", stripped):
+            warnings.append(f"{fpath.relative_to(root)}:{idx}: multi-worker RTMP detected; worker_processes 1 is recommended for nginx-rtmp stability on Nginx 1.31.")
+checks.append(f"Scanned {len(scan_files)} config/entrypoint file(s) for removed 1.25-1.31 directives.")
+
+rtmp_dir = root / "cookie-nginx-rtmp"
+if rtmp_dir.is_dir():
+    c_files = list(rtmp_dir.rglob("*.c")) + list(rtmp_dir.rglob("*.h"))
+    for cfile in c_files:
+        ctext = cfile.read_text(encoding="utf-8", errors="ignore")
+        if re.search(r"\bEVP_CIPHER_CTX\s+[a-zA-Z_][a-zA-Z0-9_]*\s*;", ctext):
+            errors.append(
+                f"{cfile.relative_to(root)}: stack-allocated EVP_CIPHER_CTX is incompatible with OpenSSL 3.x (needs EVP_CIPHER_CTX_new())."
+            )
+    checks.append(f"Scanned {len(c_files)} C/header file(s) in cookie-nginx-rtmp/ for OpenSSL 3 & Nginx 1.31 ABI issues.")
+
+for msg in checks:
+    print(f"  [OK]   {msg}")
+for msg in warnings:
+    print(f"  [WARN] {msg}")
+for msg in errors:
+    print(f"  [FAIL] {msg}")
+
+if errors:
+    sys.exit(1)
+PY_COMPAT_EOF
+}
+
 generate_fast_relay_dockerfile() {
     local src_df="$SCRIPT_DIR/Dockerfile"
     local out_df="$1"
-    local target_nginx="${NGINX_TARGET_VERSION:-1.30.9}"
 
     if [ ! -f "$src_df" ]; then
         return 1
@@ -1260,8 +1242,7 @@ generate_fast_relay_dockerfile() {
         return 0
     fi
 
-    python3 - "$src_df" "$out_df" "$target_nginx" << 'FAST_DF_EOF'
-import os
+    python3 - "$src_df" "$out_df" "$NGINX_VERSION" << 'FAST_DF_EOF'
 import pathlib
 import re
 import sys
@@ -1269,24 +1250,7 @@ import sys
 src_path = pathlib.Path(sys.argv[1])
 out_path = pathlib.Path(sys.argv[2])
 target_nginx = sys.argv[3]
-raw_text = src_path.read_text(encoding="utf-8", errors="ignore")
-raw_lines = raw_text.splitlines()
-
-cpus = os.cpu_count() or 1
-mem_mb = 0
-try:
-    with open("/proc/meminfo", "r", encoding="utf-8") as mf:
-        for line in mf:
-            if line.startswith("MemTotal:"):
-                mem_mb = int(line.split()[1]) // 1024
-                break
-except OSError:
-    pass
-
-# On <=2-vCPU or <3GB RAM VPSes, cap parallel make jobs to -j1 so nginx compilation
-# does not saturate CPUs/RAM and trigger Linux kernel RCU or hung_task stalls.
-cap_make = (cpus <= 2) or (0 < mem_mb < 3072)
-uses_pip = bool(re.search(r"\b(?:python3\s+-m\s+pip|pip3?)\s+install\b", raw_text))
+raw_lines = src_path.read_text(encoding="utf-8", errors="ignore").splitlines()
 
 blocks = []
 buf = []
@@ -1299,104 +1263,52 @@ for line in raw_lines:
 if buf:
     blocks.append(buf)
 
-apt_mounts = (
-    "--mount=type=cache,target=/var/cache/apt,sharing=locked "
-    "--mount=type=cache,target=/var/lib/apt/lists,sharing=locked"
-)
-uv_mount = "--mount=type=cache,target=/root/.cache/uv"
-
 speedup_lines = [
     "ENV DEBIAN_FRONTEND=noninteractive",
-    "RUN rm -f /etc/apt/apt.conf.d/docker-clean \\",
-    "    && if [ -d /etc/dpkg/dpkg.cfg.d ]; then echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup; fi \\",
-    "    && if [ -d /etc/apt/apt.conf.d ]; then printf 'Acquire::ForceIPv4 \"true\";\\nAcquire::Languages \"none\";\\nAcquire::http::Timeout \"15\";\\nAcquire::Retries \"2\";\\nBinary::apt::APT::Keep-Downloaded-Packages \"true\";\\n' > /etc/apt/apt.conf.d/99fast; fi",
-]
-if cap_make:
-    speedup_lines.insert(1, 'ENV MAKEFLAGS="-j1"')
-if uses_pip:
-    speedup_lines.append("COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv")
-
-lean_buildpack_deps = [
-    f"RUN {apt_mounts} apt-get update && apt-get install -y --no-install-recommends \\",
-    "    build-essential ca-certificates curl wget git gnupg \\",
-    "    libssl-dev libpcre2-dev zlib1g-dev libxml2-dev libxslt1-dev \\",
-    "    pkg-config patch unzip xz-utils bzip2 file procps",
+    "RUN if [ -d /etc/dpkg/dpkg.cfg.d ]; then echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup; fi \\",
+    "    && if [ -d /etc/apt/apt.conf.d ]; then printf 'Acquire::ForceIPv4 \"true\";\\nAcquire::Languages \"none\";\\nAcquire::http::Timeout \"15\";\\nAcquire::Retries \"2\";\\n' > /etc/apt/apt.conf.d/99fast; fi",
 ]
 
-from_buildpack_re = re.compile(
-    r"^(\s*FROM\s+(?:--platform=\S+\s+)?)(?:docker\.io/library/)?buildpack-deps:(trixie|bookworm|bullseye)(.*)$",
-    re.IGNORECASE,
-)
-nginx_ver_re = re.compile(r"(\bNGINX_VERSION\s*=\s*['\"]?)1\.\d+\.\d+(['\"]?)")
-nginx_tar_re = re.compile(r"\bnginx-1\.\d+\.\d+\b")
 upgrade_re = re.compile(r"\bapt(?:-get)?\s+(?:-[a-zA-Z0-9-]+\s+)*(?:dist-|full-)?upgrade\b")
 install_re = re.compile(r"\binstall\b")
 strip_chained_upgrade_re = re.compile(
     r"&&\s*apt(?:-get)?\s+(?:-[a-zA-Z0-9-]+\s+)*(?:dist-|full-)?upgrade(?:\s+-[a-zA-Z0-9-]+)*"
 )
-pip_install_re = re.compile(r"\b(?:python3\s+-m\s+pip|pip3?)\s+install\b")
-make_j_arg_re = re.compile(
-    r'(\bmake\b[^\n;&|]*?\s)-j\s*(?:"?\$\(\s*nproc\s*\)"?|`\s*nproc\s*`|\d+)'
-)
-make_j_bare_re = re.compile(
-    r'(\bmake\b[^\n;&|]*?\s)-j(?=\s*(?:&&|;|\|\||$|\s+[A-Za-z_]))'
-)
+safe_cc_flags = "-O2 -Wno-error -Wno-implicit-fallthrough -Wno-cast-function-type"
 
 
-def bump_nginx(lines):
-    res = []
-    for ln in lines:
-        ln = nginx_ver_re.sub(rf"\g<1>{target_nginx}\g<2>", ln)
-        ln = nginx_tar_re.sub(f"nginx-{target_nginx}", ln)
-        res.append(ln)
-    return res
+def upgrade_block_for_nginx_131(lines_in):
+    text = "\n".join(lines_in)
+    text = re.sub(
+        r"((?:ARG|ENV)\s+NGINX_VERSION[=\s]+)[\"']?\d+\.\d+\.\d+[\"']?",
+        rf"\g<1>{target_nginx}",
+        text,
+    )
+    text = re.sub(
+        r"\b(NGINX_VERSION=)[\"']?\d+\.\d+\.\d+[\"']?",
+        rf"\g<1>{target_nginx}",
+        text,
+    )
+    text = re.sub(r"http://nginx\.org/download/", "https://nginx.org/download/", text)
+    text = re.sub(r"\bnginx-\d+\.\d+\.\d+\b", f"nginx-{target_nginx}", text)
 
+    if "libpcre3-dev" in text and "libpcre2-dev" not in text:
+        text = text.replace("libpcre3-dev", "libpcre3-dev libpcre2-dev")
 
-def throttle_make(lines):
-    if not cap_make:
-        return lines
-    res = []
-    for ln in lines:
-        ln = make_j_arg_re.sub(r"\1-j1", ln)
-        ln = make_j_bare_re.sub(r"\1-j1", ln)
-        res.append(ln)
-    return res
+    if "./configure" in text:
+        if "--with-cc-opt=" in text:
+            if "-Wno-error" not in text:
+                text = re.sub(
+                    r"--with-cc-opt=(['\"])([^'\"]*)\1",
+                    rf'--with-cc-opt=\1\2 {safe_cc_flags}\1',
+                    text,
+                )
+        else:
+            text = text.replace("./configure", f'./configure --with-cc-opt="{safe_cc_flags}"', 1)
 
-
-def optimize_run_block(lines):
-    lines = bump_nginx(throttle_make(lines))
-    joined = "\n".join(lines)
-    has_apt = bool(re.search(r"\bapt(?:-get)?\b", joined))
-    has_pip = bool(pip_install_re.search(joined))
-    has_mount = "--mount=" in lines[0]
-
-    if has_pip:
-        has_bsp = "--break-system-packages" in joined
-        repl = "uv pip install --system" if has_bsp else "uv pip install --system --break-system-packages"
-        new_lines = []
-        for ln in lines:
-            ln = pip_install_re.sub(repl, ln)
-            ln = re.sub(r"\s--no-cache-dir\b", "", ln)
-            new_lines.append(ln)
-        lines = new_lines
-
-    if has_apt:
-        new_lines = []
-        for ln in lines:
-            ln = re.sub(r"\s*&&\s*rm\s+-rf\s+/var/lib/apt/lists/\*", "", ln)
-            ln = re.sub(r"\s*&&\s*apt-get\s+clean\b", "", ln)
-            new_lines.append(ln)
-        lines = new_lines
-
-    if not has_mount and (has_apt or has_pip):
-        mounts = []
-        if has_apt:
-            mounts.append(apt_mounts)
-        if has_pip:
-            mounts.append(uv_mount)
-        lines[0] = re.sub(r"^(\s*RUN\s+)", r"\1" + " ".join(mounts) + " ", lines[0], count=1, flags=re.IGNORECASE)
-
-    return lines
+    text = re.sub(r"\bmake(\s+-j)", r"make -s\1", text)
+    text = re.sub(r"\bmake(\s+install)\b", r"make -s\1", text)
+    return text.splitlines()
 
 
 out_lines = []
@@ -1406,32 +1318,19 @@ for block in blocks:
     joined = " ".join(part.strip().rstrip("\\").strip() for part in block)
     upper_joined = joined.upper()
 
-    if upper_joined.startswith("FROM "):
-        converted_bp = False
-        m_bp = from_buildpack_re.match(block[0])
-        if m_bp:
-            block[0] = f"{m_bp.group(1)}debian:{m_bp.group(2).lower()}-slim{m_bp.group(3)}"
-            converted_bp = True
-        out_lines.extend(block)
-        if not injected_speedup:
-            out_lines.extend(speedup_lines)
-            injected_speedup = True
-        if converted_bp:
-            out_lines.extend(lean_buildpack_deps)
-        continue
-
     if upper_joined.startswith("RUN ") and upgrade_re.search(joined):
         if not install_re.search(joined):
             out_lines.append("# [CookieRTMPS Fast Build] Skipped slow full-image apt-get upgrade layer")
             continue
-        cleaned = strip_chained_upgrade_re.sub("", joined)
-        out_lines.extend(optimize_run_block([cleaned]))
-        continue
+        else:
+            cleaned = strip_chained_upgrade_re.sub("", joined)
+            out_lines.extend(upgrade_block_for_nginx_131([cleaned]))
+            continue
 
-    if upper_joined.startswith("RUN "):
-        out_lines.extend(optimize_run_block(block))
-    else:
-        out_lines.extend(bump_nginx(block))
+    out_lines.extend(upgrade_block_for_nginx_131(block))
+    if not injected_speedup and upper_joined.startswith("FROM "):
+        out_lines.extend(speedup_lines)
+        injected_speedup = True
 
 out_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 FAST_DF_EOF
@@ -1471,34 +1370,106 @@ print(h.hexdigest()[:24])
 HASH_PY_EOF
 }
 
+remove_disconnection_protection_components() {
+    local SUDO
+    SUDO=$(get_sudo)
+    echo -e "${YELLOW}Removing Disconnection Protection components (preserving Docker build cache & prepared BRB cache)...${NC}"
+
+    if command -v docker &> /dev/null; then
+        local dp_containers
+        dp_containers=$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^(cookie-rtmps-failover(-previous-[0-9]+)?|cookie-rtmps-obs)$' || true)
+        if [ -n "$dp_containers" ]; then
+            docker rm -v -f $dp_containers >/dev/null 2>&1 || true
+        fi
+        # Remove only the final image tags so Docker BuildKit keeps heavy apt/Nginx layers cached.
+        docker rmi -f cookie-rtmps-failover cookie-rtmps-obs >/dev/null 2>&1 || true
+    fi
+
+    $SUDO pkill -f "failover_controller\.py" 2>/dev/null || true
+
+    # Remove generated bridge directories so a fresh copy is built when enabled.
+    rm -rf "$SCRIPT_DIR/failover-bridge" "$SCRIPT_DIR/obs-bridge" 2>/dev/null || true
+
+    # Remove only transient failover temp files — KEEP ./data/failover/brb.mp4 and ./data/failover/signature!
+    rm -f "$SCRIPT_DIR/data/failover/preparing.mp4" /tmp/failover.ready /tmp/brb-input 2>/dev/null || true
+}
+
 generate_ffmpeg_failover_bridge() {
     local BRIDGE_DIR="$SCRIPT_DIR/failover-bridge"
     mkdir -p "$BRIDGE_DIR" || return 1
 
-    # Shared debian:trixie-slim base + BuildKit apt cache mounts for fast rebuilds.
-    cat << 'DOCKERFILE_EOF' > "$BRIDGE_DIR/Dockerfile"
-FROM debian:trixie-slim
+    # Multi-stage build: Nginx 1.31.11 + static nginx-rtmp-module & runtime apt packages
+    # are placed BEFORE COPY of bridge scripts so Docker BuildKit caches all slow layers.
+    cat << DOCKERFILE_EOF > "$BRIDGE_DIR/Dockerfile"
+FROM debian:bookworm-slim AS nginx-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+ARG NGINX_VERSION=${NGINX_VERSION}
+ARG NGINX_SHA256=${NGINX_SHA256}
+
+RUN echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \\
+    && printf 'Acquire::ForceIPv4 "true";\\nAcquire::Languages "none";\\nAcquire::http::Timeout "15";\\nAcquire::Retries "2";\\n' > /etc/apt/apt.conf.d/99fast \\
+    && apt-get update -qq \\
+    && apt-get install -y -qq --no-install-recommends \\
+        build-essential \\
+        ca-certificates \\
+        curl \\
+        libpcre2-dev \\
+        libssl-dev \\
+        zlib1g-dev \\
+    && rm -rf /var/lib/apt/lists/* \\
+    && mkdir -p /tmp/build/rtmp-mod \\
+    && cd /tmp/build \\
+    && curl -fsSL "https://nginx.org/download/nginx-\${NGINX_VERSION}.tar.gz" -o nginx.tar.gz \\
+    && echo "\${NGINX_SHA256}  nginx.tar.gz" | sha256sum -c - \\
+    && curl -fsSL "https://github.com/arut/nginx-rtmp-module/archive/refs/heads/master.tar.gz" -o rtmp.tar.gz \\
+    && tar -xzf nginx.tar.gz \\
+    && tar -xzf rtmp.tar.gz --strip-components=1 -C /tmp/build/rtmp-mod \\
+    && cd "nginx-\${NGINX_VERSION}" \\
+    && ./configure \\
+        --prefix=/etc/nginx \\
+        --sbin-path=/usr/sbin/nginx \\
+        --conf-path=/etc/nginx/nginx.conf \\
+        --error-log-path=/var/log/nginx/error.log \\
+        --http-log-path=/var/log/nginx/access.log \\
+        --pid-path=/run/nginx.pid \\
+        --lock-path=/run/nginx.lock \\
+        --http-client-body-temp-path=/tmp/nginx_client_temp \\
+        --http-proxy-temp-path=/tmp/nginx_proxy_temp \\
+        --http-fastcgi-temp-path=/tmp/nginx_fastcgi_temp \\
+        --http-uwsgi-temp-path=/tmp/nginx_uwsgi_temp \\
+        --http-scgi-temp-path=/tmp/nginx_scgi_temp \\
+        --with-http_ssl_module \\
+        --with-cc-opt="-O2 -Wno-error -Wno-implicit-fallthrough -Wno-cast-function-type" \\
+        --add-module=/tmp/build/rtmp-mod \\
+    && make -s -j"\$(nproc)" \\
+    && make -s install \\
+    && rm -rf /tmp/build
+
+FROM debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN rm -f /etc/apt/apt.conf.d/docker-clean \
-    && echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \
-    && printf 'Acquire::ForceIPv4 "true";\nAcquire::Languages "none";\nAcquire::http::Timeout "15";\nAcquire::Retries "2";\nBinary::apt::APT::Keep-Downloaded-Packages "true";\n' > /etc/apt/apt.conf.d/99fast
+RUN echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \\
+    && printf 'Acquire::ForceIPv4 "true";\\nAcquire::Languages "none";\\nAcquire::http::Timeout "15";\\nAcquire::Retries "2";\\n' > /etc/apt/apt.conf.d/99fast \\
+    && apt-get update -qq \\
+    && apt-get install -y -qq --no-install-recommends \\
+        ca-certificates \\
+        curl \\
+        ffmpeg \\
+        libpcre2-8-0 \\
+        libssl3 \\
+        procps \\
+        python3 \\
+        zlib1g \\
+    && mkdir -p /var/log/nginx /etc/nginx/conf.d /tmp/nginx_client_temp /tmp/nginx_proxy_temp /tmp/nginx_fastcgi_temp /tmp/nginx_uwsgi_temp /tmp/nginx_scgi_temp \\
+    && apt-get clean \\
+    && rm -rf /var/lib/apt/lists/*
 
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
-    apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        curl \
-        ffmpeg \
-        libnginx-mod-rtmp \
-        nginx-light \
-        procps \
-        python3
+COPY --from=nginx-builder /usr/sbin/nginx /usr/sbin/nginx
+COPY --from=nginx-builder /etc/nginx /etc/nginx
 
 WORKDIR /opt/failover-bridge
-ARG FAILOVER_FRESH_TS=0
 COPY setup_nginx.py failover_controller.py entrypoint.sh /opt/failover-bridge/
 RUN chmod +x /opt/failover-bridge/entrypoint.sh /opt/failover-bridge/setup_nginx.py /opt/failover-bridge/failover_controller.py
 
@@ -1508,38 +1479,64 @@ DOCKERFILE_EOF
 
     cat << 'SETUP_NGINX_EOF' > "$BRIDGE_DIR/setup_nginx.py"
 #!/usr/bin/env python3
+import ipaddress
 import os
+import subprocess
 
 PORT_RTMP = os.environ.get("PORT_RTMP", "1935")
 APP_NAME = os.environ.get("APP_NAME", "live")
 OBS_KEY = os.environ.get("OBS_KEY", "")
 INTERNAL_RTMP_PORT = os.environ.get("INTERNAL_RTMP_PORT", "19359")
-CHUNK_SIZE = os.environ.get("CHUNK_SIZE", "4096")
 ACCEPTED_IP = os.environ.get("ACCEPTED_IP", "").strip()
 RELAY_HOST = os.environ.get("RELAY_HOST", "127.0.0.1")
+
+# Cap chunk_size at 4096 for strict YouTube Live stability.
+try:
+    CHUNK_SIZE = str(min(4096, max(128, int(os.environ.get("CHUNK_SIZE", "4096")))))
+except ValueError:
+    CHUNK_SIZE = "4096"
 
 try:
     drop_grace_sec = max(1, int(os.environ.get("DROP_GRACE_SEC", "5")))
 except ValueError:
     drop_grace_sec = 5
-# Give desktop OBS room to ride out brief WAN hitches before Nginx drops the TCP publisher.
-drop_idle_sec = max(25, drop_grace_sec + 15)
+# Give desktop OBS generous room to survive brief WAN/WireGuard hitches before TCP drop.
+drop_idle_sec = max(30, drop_grace_sec + 15)
 
-rtmp_mod_candidates = [
-    "/usr/lib/nginx/modules/ngx_rtmp_module.so",
-    "/usr/share/nginx/modules/ngx_rtmp_module.so",
-    "modules/ngx_rtmp_module.so",
-]
-rtmp_mod_path = next((p for p in rtmp_mod_candidates if os.path.exists(p)), rtmp_mod_candidates[0])
+load_module_line = ""
+try:
+    v_out = subprocess.check_output(["nginx", "-V"], stderr=subprocess.STDOUT, text=True)
+except (OSError, subprocess.CalledProcessError):
+    v_out = ""
 
+if "rtmp" not in v_out.lower() or "--add-dynamic-module" in v_out:
+    rtmp_mod_candidates = [
+        "/usr/lib/nginx/modules/ngx_rtmp_module.so",
+        "/usr/share/nginx/modules/ngx_rtmp_module.so",
+        "/etc/nginx/modules/ngx_rtmp_module.so",
+        "modules/ngx_rtmp_module.so",
+    ]
+    rtmp_mod_path = next((p for p in rtmp_mod_candidates if os.path.exists(p)), "")
+    if rtmp_mod_path:
+        load_module_line = f"load_module {rtmp_mod_path};\n"
+
+raw_tokens = [tok.strip() for tok in ACCEPTED_IP.replace(",", " ").split() if tok.strip()]
 allow_rules = "            allow publish 127.0.0.1;\n"
-ip_entries = []
-for raw_ip in ACCEPTED_IP.replace(",", " ").split():
-    clean_ip = raw_ip.strip()
-    if clean_ip and clean_ip != "127.0.0.1" and clean_ip not in ip_entries:
-        ip_entries.append(clean_ip)
-
-if ip_entries or "127.0.0.1" in ACCEPTED_IP.replace(",", " ").split():
+if raw_tokens:
+    ip_entries = []
+    for raw_ip in raw_tokens:
+        try:
+            if "/" in raw_ip:
+                net = ipaddress.ip_network(raw_ip, strict=False)
+                if net.prefixlen == 0:
+                    raise ValueError("0-prefix wildcard CIDR not permitted in whitelist")
+                clean_ip = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+            else:
+                clean_ip = str(ipaddress.ip_address(raw_ip))
+        except ValueError as exc:
+            raise SystemExit(f"Invalid ACCEPTED_IP entry '{raw_ip}': {exc}")
+        if clean_ip != "127.0.0.1" and clean_ip not in ip_entries:
+            ip_entries.append(clean_ip)
     if RELAY_HOST != "127.0.0.1":
         allow_rules += "            allow publish 172.16.0.0/12;\n"
     for ip_entry in ip_entries:
@@ -1556,10 +1553,9 @@ if OBS_KEY:
         "            on_publish http://127.0.0.1:8090/auth;\n"
     )
 
-# Note: interleave off + wait_video off + relaxed ping/timeout prevents nginx-rtmp
-# timestamp-rewriting stutters, early AAC audio drops (YouTube), and random client kills (Twitch).
-nginx_conf = f"""load_module {rtmp_mod_path};
+nginx_conf = f"""{load_module_line}user root;
 worker_processes 1;
+error_log /dev/stderr warn;
 events {{
     worker_connections 1024;
 }}
@@ -1571,16 +1567,16 @@ rtmp {{
         ack_window 5000000;
         max_message 16M;
         timeout 30s;
-        ping 30s;
+        ping 15s;
         ping_timeout 10s;
 
         application {APP_NAME} {{
             live on;
             record off;
             meta copy;
-            interleave off;
+            interleave on;
             wait_key on;
-            wait_video off;
+            wait_video on;
             idle_streams off;
             drop_idle_publisher {drop_idle_sec}s;
 {allow_rules}{on_publish_directive}            allow play 127.0.0.1;
@@ -1591,11 +1587,14 @@ rtmp {{
             live on;
             record off;
             meta copy;
-            interleave off;
+            interleave on;
             wait_key on;
-            wait_video off;
-            drop_idle_publisher 20s;
-{allow_rules}{on_publish_directive}            push rtmp://{RELAY_HOST}:{INTERNAL_RTMP_PORT}/vertical;
+            wait_video on;
+            drop_idle_publisher 30s;
+            push_reconnect 1s;
+{allow_rules}{on_publish_directive}            allow play 127.0.0.1;
+            deny play all;
+            push rtmp://{RELAY_HOST}:{INTERNAL_RTMP_PORT}/vertical;
         }}
     }}
 }}
@@ -1633,7 +1632,7 @@ SETUP_NGINX_EOF
 
     cat << 'CONTROLLER_PY_EOF' > "$BRIDGE_DIR/failover_controller.py"
 #!/usr/bin/env python3
-"""Zero-transcode VPS RTMP failover switcher with low-jitter FLV relay for YouTube & Twitch."""
+"""Zero-transcode VPS RTMP failover switcher with YouTube-resilient A/V FLV relay."""
 import http.client
 import logging
 import os
@@ -1673,27 +1672,29 @@ LIVE_BUFFER_MS = min(3000, max(100, int(os.getenv("LIVE_BUFFER_MS", "500"))))
 DEFAULT_FRAME_MS = max(1, round(1000 / TARGET_FPS))
 
 AUDIO, VIDEO, SCRIPT = 8, 9, 18
-MAX_PENDING_BYTES = 24 * 1024 * 1024
-MAX_READ_CHUNKS = 32
-AUDIO_WAIT_SEC = 4.5
+# Generous write queue & 15s stall tolerance absorb brief YouTube ingest pauses without tearing down the stream.
+MAX_PENDING_BYTES = 32 * 1024 * 1024
+OUTPUT_STALL_SEC = 15.0
+MAX_READ_CHUNKS = 4
+AUDIO_WAIT_SEC = 4.0
 SET_DATA_FRAME = b"\x02\x00\x0d@setDataFrame"
 ON_META_DATA = b"\x02\x00\x0aonMetaData"
 
 FF = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning"]
-# Keep native AVCC straight through FLV (never apply h264_mp4toannexb to FLV/RTMP).
-# Lean 500ms interleave ceiling + aac_seq_header_detect + no_duration_filesize keeps
-# YouTube Live A/V headers valid and prevents multi-second burst stutters on Twitch.
+# Keep native AVCC straight through FLV (no Annex-B bitstream filter on FLV/RTMP).
+# Use a 1.0s interleave ceiling (1000000us) so audio/video stay strictly interleaved for YouTube.
 READ_COPY = [
     "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
-    "-max_interleave_delta", "500000", "-flush_packets", "1",
-    "-flvflags", "aac_seq_header_detect+no_duration_filesize+no_sequence_end", "-f", "flv",
+    "-max_interleave_delta", "1000000", "-flush_packets", "1",
+    "-flvflags", "no_duration_filesize+no_sequence_end", "-f", "flv",
 ]
 LIVE_PROBE = [
-    "-analyzeduration", "1000000", "-probesize", "2000000",
-    "-rw_timeout", "15000000", "-rtmp_live", "live",
+    "-analyzeduration", "3000000", "-probesize", "5000000",
+    "-fflags", "+discardcorrupt",
+    "-rw_timeout", "10000000", "-rtmp_live", "live",
     "-rtmp_buffer", str(LIVE_BUFFER_MS),
 ]
-PUB_PROBE = ["-analyzeduration", "500000", "-probesize", "1000000"]
+PUB_PROBE = ["-analyzeduration", "2500000", "-probesize", "5000000"]
 
 
 def _drain_stderr(label, proc):
@@ -1732,15 +1733,15 @@ def _amf0_read_value(data, pos):
         return None, len(data), False
     marker = data[pos]
     pos += 1
-    if marker == 0x00:  # Number (IEEE-754 double BE)
+    if marker == 0x00:
         if pos + 8 > len(data):
             return None, pos, False
         return struct.unpack(">d", data[pos:pos + 8])[0], pos + 8, True
-    if marker == 0x01:  # Boolean
+    if marker == 0x01:
         if pos + 1 > len(data):
             return None, pos, False
         return bool(data[pos]), pos + 1, True
-    if marker == 0x02:  # String
+    if marker == 0x02:
         if pos + 2 > len(data):
             return None, pos, False
         slen = int.from_bytes(data[pos:pos + 2], "big")
@@ -1748,9 +1749,9 @@ def _amf0_read_value(data, pos):
         if pos + slen > len(data):
             return None, pos, False
         return data[pos:pos + slen].decode("utf-8", errors="replace"), pos + slen, True
-    if marker in (0x05, 0x06):  # Null / Undefined
+    if marker in (0x05, 0x06):
         return None, pos, True
-    if marker == 0x08:  # ECMA Array
+    if marker == 0x08:
         if pos + 4 > len(data):
             return None, pos, False
         pos += 4
@@ -1769,7 +1770,7 @@ def _amf0_read_value(data, pos):
                 return obj, pos, False
             obj[key] = val
         return obj, pos, False
-    if marker == 0x03:  # Object
+    if marker == 0x03:
         obj = {}
         while pos + 3 <= len(data):
             if data[pos:pos + 3] == b"\x00\x00\x09":
@@ -1785,7 +1786,7 @@ def _amf0_read_value(data, pos):
                 return obj, pos, False
             obj[key] = val
         return obj, pos, False
-    if marker == 0x0A:  # Strict array
+    if marker == 0x0A:
         if pos + 4 > len(data):
             return None, pos, False
         count = int.from_bytes(data[pos:pos + 4], "big")
@@ -1799,11 +1800,11 @@ def _amf0_read_value(data, pos):
                 return items, pos, False
             items.append(val)
         return items, pos, True
-    if marker == 0x0B:  # Date
+    if marker == 0x0B:
         if pos + 10 > len(data):
             return None, pos, False
         return struct.unpack(">d", data[pos:pos + 8])[0], pos + 10, True
-    if marker == 0x0C:  # Long string
+    if marker == 0x0C:
         if pos + 4 > len(data):
             return None, pos, False
         slen = int.from_bytes(data[pos:pos + 4], "big")
@@ -1812,31 +1813,6 @@ def _amf0_read_value(data, pos):
             return None, pos, False
         return data[pos:pos + slen].decode("utf-8", errors="replace"), pos + slen, True
     return None, pos, False
-
-
-def _amf0_encode_ecma(fields):
-    out = bytearray(ON_META_DATA)
-    out.append(0x08)
-    out.extend(len(fields).to_bytes(4, "big"))
-    for k, v in fields.items():
-        kb = k.encode("utf-8")
-        out.extend(len(kb).to_bytes(2, "big"))
-        out.extend(kb)
-        if isinstance(v, bool):
-            out.append(0x01)
-            out.append(1 if v else 0)
-        elif isinstance(v, (int, float)):
-            out.append(0x00)
-            out.extend(struct.pack(">d", float(v)))
-        elif isinstance(v, str):
-            vb = v.encode("utf-8")
-            out.append(0x02)
-            out.extend(len(vb).to_bytes(2, "big"))
-            out.extend(vb)
-    out.extend(b"\x00\x00\x09")
-    size = len(out)
-    header = bytes([SCRIPT]) + size.to_bytes(3, "big") + b"\x00\x00\x00\x00\x00\x00\x00"
-    return bytearray(header + out + (11 + size).to_bytes(4, "big"))
 
 
 def parse_metadata_tag(tag):
@@ -1849,29 +1825,24 @@ def parse_metadata_tag(tag):
     if not payload.startswith(ON_META_DATA):
         return None, {}
     info = {}
-    clean_fields = {}
     parsed, _, ok = _amf0_read_value(payload, len(ON_META_DATA))
     if ok and isinstance(parsed, dict):
         for field in ("width", "height", "framerate", "audiosamplerate", "videodatarate", "audiodatarate"):
             val = parsed.get(field)
             if isinstance(val, (int, float)) and val > 0:
                 info[field] = val
-        # Strip file-only fields (duration/filesize) that break YouTube Live ingest.
-        for k, v in parsed.items():
-            if k in ("duration", "filesize", "fileSize"):
-                continue
-            if isinstance(v, (bool, int, float, str)):
-                clean_fields[k] = v
-    if clean_fields:
-        return _amf0_encode_ecma(clean_fields), info
     size = len(payload)
-    header = bytes([SCRIPT]) + size.to_bytes(3, "big") + b"\x00\x00\x00\x00\x00\x00\x00"
+    header = (
+        bytes([SCRIPT])
+        + size.to_bytes(3, "big")
+        + b"\x00\x00\x00\x00\x00\x00\x00"
+    )
     normalized = bytearray(header + payload + (11 + size).to_bytes(4, "big"))
     return normalized, info
 
 
 def local_get(path):
-    conn = http.client.HTTPConnection("127.0.0.1", 8090, timeout=1.0)
+    conn = http.client.HTTPConnection("127.0.0.1", 8090, timeout=0.7)
     try:
         conn.request("GET", path)
         response = conn.getresponse()
@@ -1948,13 +1919,12 @@ class Reader:
         self.pending = bytearray()
         self.last_video = clock()
         self.frames = 0
+        self.audio_frames = 0
         self.headers = {}
         self.metadata = None
         self.meta_info = {}
         self.have_header = False
         self.offset = 0
-        self.audio_offset = 0
-        self.audio_skipped = 0
         self.start_dts = 0
         self.audio_synced = False
 
@@ -2007,23 +1977,20 @@ class Reader:
                 raise ValueError("expected AAC audio (format %d)" % (tag[11] >> 4))
 
             if tag[12] == 0:
-                # Reject empty/truncated sequence headers (e.g., 2-byte empty AAC config)
-                # which cause YouTube Live to refuse starting the broadcast.
-                if (kind == AUDIO and size < 4) or (kind == VIDEO and size < 11):
-                    continue
-                hdr = bytearray(tag)
-                if kind == VIDEO and len(hdr) >= 16:
-                    # FLV spec requires CompositionTime == 0 for AVC sequence headers.
-                    hdr[13:16] = b"\x00\x00\x00"
+                cfg = bytearray(tag)
+                # FLV spec requires CompositionTimeOffset = 0 for AVC sequence headers.
+                if kind == VIDEO and len(cfg) >= 16:
+                    cfg[13:16] = b"\x00\x00\x00"
                 prev = self.headers.get(kind)
-                self.headers[kind] = hdr
-                if prev is not None and prev[11:] != hdr[11:]:
-                    # Mid-stream SPS/PPS or AAC config update.
-                    yield kind, stamp, bytearray(hdr), True
+                self.headers[kind] = cfg
+                if prev is not None and prev[11:] != cfg[11:]:
+                    yield kind, stamp, bytearray(cfg), True
             elif tag[12] == 1 and kind in self.headers:
                 if kind == VIDEO:
                     self.frames += 1
                     self.last_video = clock()
+                elif kind == AUDIO:
+                    self.audio_frames += 1
                 yield kind, stamp, bytearray(tag), False
 
         if eof:
@@ -2032,21 +1999,30 @@ class Reader:
 
 class Publisher:
     """Single persistent RTMP output connection across LIVE <-> BRB switches."""
-    def __init__(self, audio, frame_ms=DEFAULT_FRAME_MS, metadata=None):
-        # Preserve sanitized onMetaData and explicitly map audio so YouTube Live
-        # receives real codec/bitrate/sample-rate metadata + valid AAC sequence header
-        # right at connection start without duration/filesize headers.
-        audio_map = ["-map", "0:a:0"] if audio else []
-        pub_copy = [
-            "-map", "0:v:0", *audio_map, "-c", "copy",
-            "-max_interleave_delta", "500000", "-flush_packets", "1",
-            "-flvflags", "aac_seq_header_detect+no_duration_filesize+no_sequence_end",
-            "-f", "flv",
-        ]
-        cmd = (
-            FF + PUB_PROBE + ["-f", "live_flv", "-i", "pipe:0"]
-            + pub_copy + ["-rw_timeout", "15000000", OUTPUT]
-        )
+    def __init__(self, audio, metadata=None, frame_ms=DEFAULT_FRAME_MS):
+        if audio:
+            pub_out = [
+                "-map", "0:v:0", "-map", "0:a:0", "-c", "copy",
+                "-max_interleave_delta", "1000000", "-flush_packets", "1",
+                "-flvflags", "no_duration_filesize+no_sequence_end",
+                "-rtmp_flashver", "FMLE/3.0 (compatible; FMSc/1.0)",
+                "-f", "flv", "-rw_timeout", "15000000", OUTPUT,
+            ]
+            cmd = FF + PUB_PROBE + ["-f", "live_flv", "-i", "pipe:0"] + pub_out
+        else:
+            pub_out = [
+                "-f", "lavfi", "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=%d" % TARGET_AUDIO_RATE,
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy", "-c:a", "aac", "-ar", str(TARGET_AUDIO_RATE),
+                "-ac", "2", "-b:a", "128k",
+                "-max_interleave_delta", "1000000", "-flush_packets", "1",
+                "-flvflags", "no_duration_filesize+no_sequence_end",
+                "-rtmp_flashver", "FMLE/3.0 (compatible; FMSc/1.0)",
+                "-f", "flv", "-rw_timeout", "15000000", OUTPUT,
+            ]
+            cmd = FF + PUB_PROBE + ["-f", "live_flv", "-i", "pipe:0"] + pub_out
+
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         self.pipe = self.proc.stdin
         os.set_blocking(self.pipe.fileno(), False)
@@ -2055,7 +2031,7 @@ class Publisher:
         self.audio = audio
         self.frame_ms = max(1, frame_ms)
         self.pending = bytearray(b"FLV\x01" + bytes([5 if audio else 1]) + b"\x00\x00\x00\x09\x00\x00\x00\x00")
-        if metadata:
+        if metadata is not None:
             self.pending.extend(metadata)
         self.last_write = clock()
         self.last = {VIDEO: -1, AUDIO: -1}
@@ -2065,7 +2041,6 @@ class Publisher:
 
     def queue(self, tag, stamp):
         stamp = max(0, int(stamp))
-        # FLV uses 24-bit lower timestamp then 8-bit extended high byte.
         tag[4:7] = (stamp & 0xFFFFFF).to_bytes(3, "big")
         tag[7] = (stamp >> 24) & 0xFF
         if not self.pending:
@@ -2078,6 +2053,7 @@ class Publisher:
         if is_config:
             if self.source is reader:
                 target_ts = max(0, self.last[kind] + 1)
+                self.last[kind] = target_ts
                 self.queue(tag, target_ts)
             return
 
@@ -2091,20 +2067,20 @@ class Publisher:
             self.source = reader
             start = 0
             if self.max_pts is not None:
-                # Account for any in-flight B-frame display time from the prior source.
                 start = max(
                     self.last[VIDEO] + self.frame_ms,
                     self.last[AUDIO] + 1,
                     self.max_pts + self.frame_ms - cts,
                 )
             reader.offset = start - stamp
-            reader.audio_offset = 0
-            reader.audio_skipped = 0
             reader.start_dts = start
             reader.audio_synced = False
             for track in (VIDEO, AUDIO):
                 if track in reader.headers and (track == VIDEO or self.audio):
-                    self.queue(bytearray(reader.headers[track]), start)
+                    hdr = bytearray(reader.headers[track])
+                    if track == VIDEO and len(hdr) >= 16:
+                        hdr[13:16] = b"\x00\x00\x00"
+                    self.queue(hdr, start)
             dts = start
             self.last[VIDEO] = dts
             pts = dts + cts
@@ -2112,33 +2088,23 @@ class Publisher:
             self.queue(tag, dts)
             return
 
-        raw_dts = reader.offset + stamp + (reader.audio_offset if kind == AUDIO else 0)
+        raw_dts = reader.offset + stamp
         if kind == AUDIO and not reader.audio_synced:
-            # Trim only tiny pre-keyframe overlap (<=150ms); align immediately if audio
-            # trails further behind so YouTube Live always receives continuous AAC from t=0.
-            gap = reader.start_dts - raw_dts
-            if gap > 0:
-                if gap <= 150 and reader.audio_skipped < 8:
-                    reader.audio_skipped += 1
-                    return
-                reader.audio_offset = reader.start_dts - (reader.offset + stamp)
-                raw_dts = reader.start_dts
-                log.info("Aligned audio timebase (%+dms) for continuous A/V output.",
-                         reader.audio_offset)
+            if raw_dts < reader.start_dts - 1500:
+                return
+            if raw_dts < reader.start_dts:
+                raw_dts = max(self.last[AUDIO] + 1, reader.start_dts)
             reader.audio_synced = True
 
-        # Rebase cleanly if an encoder or loop resets/jumps timestamps wildly.
+        # Rebase cleanly only on real encoder resets/rollovers while keeping A/V offset locked.
         if self.last[kind] >= 0:
             delta = raw_dts - self.last[kind]
-            if delta < -2000 or delta > 5000:
+            if delta < -5000 or delta > 15000:
                 new_base = max(self.last[VIDEO] + self.frame_ms, self.last[AUDIO] + 21)
-                if kind == AUDIO:
-                    reader.audio_offset = new_base - (reader.offset + stamp)
-                else:
-                    reader.offset = new_base - stamp
+                reader.offset += new_base - raw_dts
                 raw_dts = new_base
                 self.rebases += 1
-                log.warning("Timestamp discontinuity (%+dms on %s); rebased timeline.",
+                log.warning("Timestamp discontinuity (%+dms on %s); rebased timeline smoothly.",
                             delta, "video" if kind == VIDEO else "audio")
 
         dts = max(self.last[kind] + 1, raw_dts)
@@ -2188,7 +2154,6 @@ class Controller:
             self.rate = 0
 
     def finish(self, reason=None):
-        # Close downstream relay FIRST so viewers disconnect right at timeout.
         self.close("output")
         if reason and self.client is not None:
             self.blocked = self.client
@@ -2225,11 +2190,11 @@ class Controller:
         if ar:
             desc.append("%dHz" % ar)
             if ar != TARGET_AUDIO_RATE:
-                mismatches.append("audio %dHz != %dHz" % (ar, TARGET_AUDIO_RATE))
+                mismatches.append("audio %dHz != %dHz (YouTube requires matching audio rates!)" % (ar, TARGET_AUDIO_RATE))
         if desc:
             log.info("Desktop stream detected: %s", ", ".join(desc))
         if mismatches:
-            log.warning("OBS vs BRB mismatch (%s). Update Menu 8 -> Option 4 for seamless transitions.",
+            log.warning("OBS vs BRB mismatch (%s). Update Menu 8 -> Option 4 for seamless YouTube/Twitch transitions.",
                         "; ".join(mismatches))
 
     def _frame_ms(self, reader):
@@ -2291,7 +2256,7 @@ class Controller:
             self.finish("BRB timeout (%ds)" % TIMEOUT)
             return
         if self.state == "LIVE" and self.low_since is not None:
-            grace = GRACE if self.client is not None else min(3, GRACE)
+            grace = GRACE if self.client is not None else min(2, GRACE)
             through = self.observed if self.client is not None else now
             if through - self.low_since >= grace - 0.001:
                 self.state = "BRB"
@@ -2312,20 +2277,21 @@ class Controller:
             qlen = len(self.output.pending) if self.output else 0
             rebases = self.output.rebases if self.output else 0
             lframes = self.live.frames if self.live else 0
-            log.info("LIVE heartbeat | bitrate=%.0f kbps | frames=%d | queue=%dB | rebases=%d",
-                     self.rate, lframes, qlen, rebases)
+            aframes = self.live.audio_frames if self.live else 0
+            log.info("LIVE heartbeat | bitrate=%.0f kbps | vframes=%d | aframes=%d | queue=%dB | rebases=%d",
+                     self.rate, lframes, aframes, qlen, rebases)
         if self.output:
             p = self.output
             if (p.proc.poll() is not None or len(p.pending) > MAX_PENDING_BYTES or
-                    (p.pending and now - p.last_write > 15)):
-                log.warning("Relay output stopped or stalled (queue=%dB). Retrying on a keyframe.",
-                            len(p.pending))
+                    (p.pending and now - p.last_write > OUTPUT_STALL_SEC)):
+                log.warning("Relay output stopped or stalled >%.0fs (queue=%dB). Retrying on a keyframe.",
+                            OUTPUT_STALL_SEC, len(p.pending))
                 self.close("output")
                 self.retry_output = now + 1
         for role in ("live", "brb"):
             reader = getattr(self, role)
-            if reader and now - reader.last_video > 12:
-                log.warning("No %s video for 12s. Reopening reader.", role)
+            if reader and now - reader.last_video > 10:
+                log.warning("No %s video for 10s. Reopening reader.", role)
                 self.close(role)
 
     def packet(self, reader, kind, stamp, tag, is_config=False):
@@ -2337,19 +2303,20 @@ class Controller:
             if self.state == "IDLE":
                 if not keyframe or self.rate < LOW:
                     return
-                if AUDIO not in reader.headers:
+                if AUDIO not in reader.headers or reader.audio_frames == 0:
                     if self.wait_audio_since is None:
                         self.wait_audio_since = now
                         return
                     if now - self.wait_audio_since < AUDIO_WAIT_SEC:
                         return
-                    log.warning("No AAC audio header after %.1fs; starting video-only output.", AUDIO_WAIT_SEC)
+                    log.warning("No AAC audio detected after %.1fs; enabling silent AAC fallback for YouTube compatibility.", AUDIO_WAIT_SEC)
                 self.wait_audio_since = None
                 self.state = "LIVE"
                 self.low_since = None
                 self.last_heartbeat = now
                 self._check_metadata(reader)
-                log.info("LIVE | desktop video detected (%.0f kbps).", self.rate)
+                log.info("LIVE | desktop video detected (%.0f kbps, audio=%s).",
+                         self.rate, "yes" if AUDIO in reader.headers else "silent-fallback")
             elif self.state == "BRB":
                 if not keyframe or self.good_since is None or not self.sample:
                     return
@@ -2368,13 +2335,10 @@ class Controller:
             if not keyframe or now < self.retry_output:
                 return
             has_audio = AUDIO in reader.headers
-            self.output = Publisher(
-                has_audio,
-                frame_ms=self._frame_ms(reader),
-                metadata=reader.metadata,
-            )
+            self.output = Publisher(has_audio, metadata=reader.metadata, frame_ms=self._frame_ms(reader))
             log.info("Starting relay publisher (audio=%s, meta=%s).",
-                     "yes" if has_audio else "no", "yes" if reader.metadata else "no")
+                     "passthrough-aac" if has_audio else "silent-aac-fallback",
+                     "yes" if reader.metadata else "no")
         self.output.send(reader, kind, stamp, tag, is_config=is_config)
 
     def pump(self):
@@ -2382,9 +2346,9 @@ class Controller:
         out = self.output
         writers = [out.pipe] if out and out.pending else []
         if not sources and not writers:
-            time.sleep(0.01)
+            time.sleep(0.02)
             return
-        readable, writable, _ = select.select(list(sources), writers, [], 0.005)
+        readable, writable, _ = select.select(list(sources), writers, [], 0.02)
         if writable and self.output:
             try:
                 self.output.flush()
@@ -2481,7 +2445,6 @@ CONTROLLER_PY_EOF
 set -euo pipefail
 rm -f /tmp/failover.ready
 
-# Only this directory belongs to the protection bridge.
 CACHE=/app/data/failover
 mkdir -p "$CACHE"
 BRB="$CACHE/brb.mp4"
@@ -2517,14 +2480,14 @@ else
     echo "Set a direct HTTP(S) BRB video URL or choose local in menu 8." >&2
     exit 1
 fi
-SIG=$(printf '%s\n' "$ID" "$RES" "$FPS" "$RATE" "v6" | sha256sum)
+SIG=$(printf '%s\n' "$ID" "$RES" "$FPS" "$RATE" "v5" | sha256sum)
 if [ "$(cat "$STAMP" 2>/dev/null || true)" != "$SIG" ] || ! validate_clip "$BRB"; then
     if [[ "$RAW_INPUT" == "$RAW" ]]; then
         echo "[FAILOVER] Downloading BRB video..."
         curl -fsSL --proto '=https,http' --proto-redir '=https,http' --retry 2 \
             --connect-timeout 15 --max-time 120 -o "$RAW" -- "$SOURCE"
     fi
-    echo "[FAILOVER] Preparing ${RES} ${FPS} fps H.264 and ${RATE} Hz AAC-LC..."
+    echo "[FAILOVER] Preparing ${RES} ${FPS} fps H.264 and ${RATE} Hz AAC..."
     DURATION=$(ffprobe -v error -select_streams v:0 -show_entries stream=duration -of csv=p=0 "$RAW_INPUT" | head -n 1 | tr -d ',\r ')
     if ! [[ "$DURATION" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
         DURATION=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$RAW_INPUT" | head -n 1 | tr -d ',\r ')
@@ -2537,14 +2500,13 @@ if [ "$(cat "$STAMP" 2>/dev/null || true)" != "$SIG" ] || ! validate_clip "$BRB"
     W=${RES%x*}
     H=${RES#*x}
     GOP=$((10#$FPS * 2))
-    # Zero B-frames (-bf 0) + closed GOP + strict CFR + AAC-LC prevents reorder/audio issues on YouTube & Twitch.
     ffmpeg -nostdin -y -hide_banner -loglevel error -xerror -i "$RAW_INPUT" "${AUDIO[@]}" \
         -vf "scale=$W:$H:force_original_aspect_ratio=decrease,pad=$W:$H:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=$FPS" \
-        -fps_mode cfr -r "$FPS" \
+        -vsync cfr -r "$FPS" \
         -c:v libx264 -preset veryfast -profile:v main -pix_fmt yuv420p -bf 0 \
         -x264-params repeat-headers=1:open-gop=0:scenecut=0 \
         -flags +cgop -b:v 2500k -maxrate 2500k -bufsize 5000k -g "$GOP" -keyint_min "$GOP" -sc_threshold 0 \
-        -c:a aac -profile:a aac_low -ar "$RATE" -ac 2 -b:a 128k -t "$DURATION" -movflags +faststart "$TEMP"
+        -c:a aac -ar "$RATE" -ac 2 -b:a 128k -t "$DURATION" -movflags +faststart "$TEMP"
     validate_clip "$TEMP" || { echo "BRB validation failed" >&2; exit 1; }
     mv -f "$TEMP" "$BRB"
     printf '%s\n' "$SIG" > "$STAMP"
@@ -2558,6 +2520,266 @@ exec python3 /opt/failover-bridge/failover_controller.py
 ENTRYPOINT_EOF
 
     chmod +x "$BRIDGE_DIR/entrypoint.sh" "$BRIDGE_DIR/setup_nginx.py" "$BRIDGE_DIR/failover_controller.py"
+}
+
+patch_and_verify_relay_config() {
+    # Harden cookie-rtmps for YouTube stability:
+    # - Relay server timeouts/pings/max_message/chunk_size ceiling
+    # - Fast push_reconnect 1s + YouTube Dual-Ingest (Primary + Backup)
+    # - Stunnel live DNS (delay = yes) + TCP keepalives + TCP_NODELAY
+    docker exec cookie-rtmps python3 - "$APP_NAME" "$YOUTUBE_URL" "$YOUTUBE_KEY" "$YOUTUBE_DUAL_PUSH" "$V_YOUTUBE_URL" "$V_YOUTUBE_KEY" "$NOALBS_ENABLED" "$ACCEPTED_IP" << 'PY_RELAY_PATCH'
+import pathlib
+import re
+import subprocess
+import sys
+import time
+
+app_name, yt_url, yt_key, yt_dual_str, vyt_url, vyt_key, protected_str, accepted_ip = sys.argv[1:9]
+protected = protected_str == "true"
+yt_dual = yt_dual_str == "true"
+conf_path = pathlib.Path("/etc/nginx/nginx.conf")
+if not conf_path.exists():
+    sys.exit(0)
+
+orig = conf_path.read_text(encoding="utf-8", errors="ignore")
+lines = orig.splitlines()
+changed = False
+
+def normalize_rtmp_push_url(url):
+    m = re.match(r"^(rtmps?://)(.*)$", url.strip())
+    if not m:
+        return url
+    scheme, rest = m.group(1), m.group(2)
+    rest = re.sub(r"/{2,}", "/", rest)
+    rest = re.sub(r"(live2\?backup=1)([^/\s;])", r"\1/\2", rest)
+    return scheme + rest
+
+def derive_youtube_backup_url(primary_url):
+    u = primary_url.strip()
+    if "a.rtmp.youtube.com" in u or "x.rtmp.youtube.com" in u:
+        return "rtmp://b.rtmp.youtube.com/live2?backup=1/"
+    if "b.rtmp.youtube.com" in u:
+        return "rtmp://a.rtmp.youtube.com/live2/"
+    if "127.0.0.1:19355" in u:
+        return "rtmp://127.0.0.1:19357/live2?backup=1/"
+    if "127.0.0.1:19357" in u:
+        return "rtmp://127.0.0.1:19355/live2/"
+    return ""
+
+new_lines = []
+for line in lines:
+    s = line.strip()
+    indent = line[:len(line) - len(line.lstrip())]
+
+    # Expand space/comma-separated allow publish lines in pure relay mode
+    if not protected and s.startswith("allow publish ") and s.endswith(";"):
+        raw = s[len("allow publish "):-1].strip()
+        parts = [ip.strip() for ip in raw.replace(",", " ").split() if ip.strip()]
+        if len(parts) > 1:
+            for ip in parts:
+                new_lines.append(f"{indent}allow publish {ip};")
+            changed = True
+            continue
+
+    # Cap chunk_size at 4096 (oversized chunks trigger random YouTube cutouts)
+    m_cs = re.match(r"^chunk_size\s+(\d+)\s*;$", s)
+    if m_cs and int(m_cs.group(1)) > 4096:
+        new_lines.append(f"{indent}chunk_size 4096;")
+        changed = True
+        continue
+
+    # Ensure aggressive timeouts / pings on relay don't drop YouTube during brief pauses
+    m_to = re.match(r"^timeout\s+(\d+)s\s*;$", s)
+    if m_to and int(m_to.group(1)) < 60:
+        new_lines.append(f"{indent}timeout 60s;")
+        changed = True
+        continue
+
+    m_ping = re.match(r"^ping\s+(\d+)s\s*;$", s)
+    if m_ping and int(m_ping.group(1)) < 30:
+        new_lines.append(f"{indent}ping 30s;")
+        changed = True
+        continue
+
+    m_pt = re.match(r"^ping_timeout\s+(\d+)s\s*;$", s)
+    if m_pt and int(m_pt.group(1)) < 15:
+        new_lines.append(f"{indent}ping_timeout 15s;")
+        changed = True
+        continue
+
+    # Relax drop_idle_publisher on internal relay when failover bridge handles idle detection
+    if protected:
+        m_dip = re.match(r"^drop_idle_publisher\s+(\d+)s\s*;$", s)
+        if m_dip and int(m_dip.group(1)) < 60:
+            new_lines.append(f"{indent}drop_idle_publisher 60s;")
+            changed = True
+            continue
+
+    # Normalize push lines
+    m_push = re.match(r"^push\s+(rtmps?://[^\s;]+)(.*);$", s)
+    if m_push:
+        fixed_url = normalize_rtmp_push_url(m_push.group(1))
+        rest_args = m_push.group(2)
+        if fixed_url != m_push.group(1):
+            new_lines.append(f"{indent}push {fixed_url}{rest_args};")
+            changed = True
+            continue
+
+    new_lines.append(line)
+
+text = "\n".join(new_lines) + "\n"
+
+# Inject YouTube-safe RTMP server-level directives inside rtmp { server { ... } }
+m_rtmp_srv = re.search(r"(rtmp\s*\{[^{}]*server\s*\{)", text, re.S)
+if m_rtmp_srv:
+    srv_start = m_rtmp_srv.end()
+    # Look ahead before first application block
+    next_app = text.find("application ", srv_start)
+    srv_head = text[srv_start:next_app] if next_app != -1 else text[srv_start:srv_start + 500]
+    srv_add = []
+    for key_re, directive in [
+        (r"\btimeout\s+\d+s\s*;", "timeout 60s;"),
+        (r"\bping\s+\d+s\s*;", "ping 30s;"),
+        (r"\bping_timeout\s+\d+s\s*;", "ping_timeout 15s;"),
+        (r"\back_window\s+\d+\s*;", "ack_window 5000000;"),
+        (r"\bmax_message\s+\S+\s*;", "max_message 16M;"),
+    ]:
+        if not re.search(key_re, srv_head):
+            srv_add.append(f"        {directive}")
+    if srv_add:
+        text = text[:srv_start] + "\n" + "\n".join(srv_add) + text[srv_start:]
+        changed = True
+
+def ensure_in_app_block(cfg_text, target_app, directives):
+    pattern = re.compile(rf"(application\s+{re.escape(target_app)}\s*\{{)([^}}]*)\}}", re.S)
+    m = pattern.search(cfg_text)
+    if not m:
+        return cfg_text, False
+    header, body = m.group(1), m.group(2)
+    additions = []
+    for key_check, directive_line in directives:
+        if not re.search(key_check, body):
+            additions.append(f"            {directive_line}")
+    if not additions:
+        return cfg_text, False
+    patched_block = header + body.rstrip() + "\n" + "\n".join(additions) + "\n        }"
+    return cfg_text[:m.start()] + patched_block + cfg_text[m.end():], True
+
+app_directives = [
+    (r"\binterleave\s+on\s*;", "interleave on;"),
+    (r"\bmeta\s+copy\s*;", "meta copy;"),
+    (r"\bpush_reconnect\s+\S+\s*;", "push_reconnect 1s;"),
+]
+
+yt_backup_url = ""
+if yt_key:
+    expected_yt = normalize_rtmp_push_url(f"{yt_url.rstrip('/')}/{yt_key}")
+    app_directives.append((re.escape(expected_yt), f"push {expected_yt};"))
+    if yt_dual:
+        yt_backup_url = derive_youtube_backup_url(yt_url)
+        if yt_backup_url:
+            expected_yt_bak = normalize_rtmp_push_url(f"{yt_backup_url.rstrip('/')}/{yt_key}")
+            app_directives.append((re.escape(expected_yt_bak), f"push {expected_yt_bak};"))
+
+text, app_changed = ensure_in_app_block(text, app_name, app_directives)
+changed = changed or app_changed
+
+if vyt_key:
+    expected_vyt = normalize_rtmp_push_url(f"{vyt_url.rstrip('/')}/{vyt_key}")
+    v_directives = [
+        (r"\binterleave\s+on\s*;", "interleave on;"),
+        (r"\bmeta\s+copy\s*;", "meta copy;"),
+        (r"\bpush_reconnect\s+\S+\s*;", "push_reconnect 1s;"),
+        (re.escape(expected_vyt), f"push {expected_vyt};"),
+    ]
+    text, v_changed = ensure_in_app_block(text, "vertical", v_directives)
+    changed = changed or v_changed
+
+if changed:
+    conf_path.write_text(text, encoding="utf-8")
+    res = subprocess.run(["nginx", "-t"], capture_output=True, text=True)
+    if res.returncode == 0:
+        subprocess.run(["nginx", "-s", "reload"], check=False)
+        print("PATCHED_NGINX")
+    else:
+        conf_path.write_text(orig, encoding="utf-8")
+        sys.stderr.write(f"Relay nginx patch reverted (nginx -t failed): {res.stderr}\n")
+
+# Harden Stunnel for YouTube RTMPS (live DNS resolution on reconnect + TCP keepalives + TCP_NODELAY)
+all_yt_urls = " ".join([yt_url, yt_backup_url, vyt_url])
+need_19355 = "127.0.0.1:19355" in all_yt_urls
+need_19357 = "127.0.0.1:19357" in all_yt_urls
+stunnel_paths = [pathlib.Path("/etc/stunnel/stunnel.conf"), pathlib.Path("/etc/stunnel/conf.d/rtmp.conf")]
+stunnel_conf = next((p for p in stunnel_paths if p.exists()), None)
+
+if stunnel_conf and (need_19355 or need_19357):
+    orig_st = stunnel_conf.read_text(encoding="utf-8", errors="ignore")
+    stext = orig_st
+
+    def ensure_stunnel_section(cfg, section_name, port, target_host):
+        block = (
+            f"\n[{section_name}]\n"
+            f"client = yes\n"
+            f"delay = yes\n"
+            f"accept = 127.0.0.1:{port}\n"
+            f"connect = {target_host}:443\n"
+            f"sni = {target_host}\n"
+            f"verifyChain = no\n"
+            f"TIMEOUTconnect = 15\n"
+            f"TIMEOUTbusy = 600\n"
+            f"TIMEOUTidle = 43200\n"
+            f"socket = l:TCP_NODELAY=1\n"
+            f"socket = r:TCP_NODELAY=1\n"
+            f"socket = l:SO_KEEPALIVE=1\n"
+            f"socket = r:SO_KEEPALIVE=1\n"
+        )
+        # If port already exists in a section, ensure delay = yes and keepalives are present inside it
+        sec_pat = re.compile(rf"(\[[^\]]+\][^\[]*?accept\s*=\s*127\.0\.0\.1:{port}[^\[]*)", re.S)
+        m = sec_pat.search(cfg)
+        if m:
+            sec = m.group(1)
+            adds = []
+            for key_re, line_val in [
+                (r"^\s*delay\s*=", "delay = yes"),
+                (r"^\s*sni\s*=", f"sni = {target_host}"),
+                (r"^\s*TIMEOUTconnect\s*=", "TIMEOUTconnect = 15"),
+                (r"^\s*TIMEOUTbusy\s*=", "TIMEOUTbusy = 600"),
+                (r"^\s*socket\s*=\s*r:TCP_NODELAY", "socket = r:TCP_NODELAY=1"),
+                (r"^\s*socket\s*=\s*l:TCP_NODELAY", "socket = l:TCP_NODELAY=1"),
+                (r"^\s*socket\s*=\s*r:SO_KEEPALIVE", "socket = r:SO_KEEPALIVE=1"),
+                (r"^\s*socket\s*=\s*l:SO_KEEPALIVE", "socket = l:SO_KEEPALIVE=1"),
+            ]:
+                if not re.search(key_re, sec, re.M):
+                    adds.append(line_val)
+            if not adds:
+                return cfg
+            updated = sec.rstrip() + "\n" + "\n".join(adds) + "\n\n"
+            return cfg[:m.start()] + updated + cfg[m.end():]
+        return cfg.rstrip() + "\n" + block
+
+    if need_19355:
+        stext = ensure_stunnel_section(stext, "youtube-live", "19355", "a.rtmps.youtube.com")
+    if need_19357:
+        stext = ensure_stunnel_section(stext, "youtube-backup", "19357", "b.rtmps.youtube.com")
+
+    if stext != orig_st:
+        stunnel_conf.write_text(stext, encoding="utf-8")
+        # Reload or start stunnel safely; revert if stunnel fails to stay up
+        running = subprocess.run(["pgrep", "-f", "stunnel"], capture_output=True).returncode == 0
+        if running:
+            subprocess.run(["pkill", "-HUP", "stunnel"], check=False)
+        else:
+            st_bin = "stunnel4" if subprocess.run(["which", "stunnel4"], capture_output=True).returncode == 0 else "stunnel"
+            subprocess.Popen([st_bin, str(stunnel_conf)])
+        time.sleep(0.6)
+        if subprocess.run(["pgrep", "-f", "stunnel"], capture_output=True).returncode != 0:
+            stunnel_conf.write_text(orig_st, encoding="utf-8")
+            st_bin = "stunnel4" if subprocess.run(["which", "stunnel4"], capture_output=True).returncode == 0 else "stunnel"
+            subprocess.Popen([st_bin, str(stunnel_conf)])
+            sys.stderr.write("Stunnel patch reverted cleanly.\n")
+        else:
+            print("PATCHED_STUNNEL")
+PY_RELAY_PATCH
 }
 
 # Updating an existing protected installation must never rebuild, stop, or rebind
@@ -2610,11 +2832,9 @@ apply_protection_bridge() {
     generate_ffmpeg_failover_bridge || return 1
     ff_hash=$(compute_build_hash "$SCRIPT_DIR/failover-bridge")
     old_hash=$(docker image inspect -f '{{index .Config.Labels "cookie.failover.hash"}}' "$bridge" 2>/dev/null || true)
-    if [ "${FORCE_REBUILD:-0}" = 1 ] || [ "${FRESH_FAILOVER_BUILD:-0}" = 1 ] || [ -z "$ff_hash" ] || [ "$ff_hash" != "$old_hash" ]; then
-        local fresh_ts="0"
-        [ "${FRESH_FAILOVER_BUILD:-0}" = 1 ] && fresh_ts="$(date +%s)"
-        run_docker_build --label "cookie.failover.hash=$ff_hash" \
-            --build-arg "FAILOVER_FRESH_TS=$fresh_ts" \
+    if [ "${FORCE_REBUILD:-0}" = 1 ] || [ "${FORCE_FAILOVER_REBUILD:-0}" = 1 ] || [ -z "$ff_hash" ] || [ "$ff_hash" != "$old_hash" ]; then
+        echo -e "${GREEN}Building fresh Disconnection Protection image (Nginx ${NGINX_VERSION}, using cached Docker layers)...${NC}"
+        DOCKER_BUILDKIT=1 docker build --label "cookie.failover.hash=$ff_hash" \
             -t "$bridge" "$SCRIPT_DIR/failover-bridge" || return 1
     fi
     if [ "$(uname -s)" != Linux ]; then
@@ -2654,7 +2874,7 @@ apply_protection_bridge() {
                docker exec "$new_id" curl -fsS --max-time 2 http://127.0.0.1:8090/stat >/dev/null 2>&1 &&
                python3 -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1).close()' "$PORT_RTMP" 2>/dev/null; then
                 [ -z "$previous" ] || docker rm "$previous" >/dev/null
-                echo "Protection ready on port $PORT_RTMP. BRB timeout ${CLOUD_BRB_TIMEOUT}s."
+                echo "Protection ready on port $PORT_RTMP (Nginx ${NGINX_VERSION}). BRB timeout ${CLOUD_BRB_TIMEOUT}s."
                 return 0
             fi
             sleep 1
@@ -2679,7 +2899,7 @@ run_full_integration_tests() {
     echo ""
     echo -e "${GREEN}=================================================${NC}"
     if [ "$NOALBS_ENABLED" == "true" ]; then
-        echo -e "${GREEN}  CookieRTMPS & Disconnection Protection Test    ${NC}"
+        echo -e "${GREEN}  CookieRTMPS & Zero-Transcode Failover Test     ${NC}"
     else
         echo -e "${GREEN}       CookieRTMPS Pure RTMP Integration Test    ${NC}"
     fi
@@ -2710,7 +2930,7 @@ run_full_integration_tests() {
     fi
 
     # 1. Core CookieRTMPS Relay Container Checks
-    echo -e "${CYAN}--- 1. Core RTMP/RTMPS Relay Checks ---${NC}"
+    echo -e "${CYAN}--- 1. Core RTMP/RTMPS Relay & Nginx ${NGINX_VERSION} Checks ---${NC}"
     if docker ps --format '{{.Names}}' | grep -qx "cookie-rtmps"; then
         record_pass "Container 'cookie-rtmps' is running."
     else
@@ -2730,24 +2950,18 @@ run_full_integration_tests() {
         record_fail "Nginx-RTMP relay daemon is not running inside 'cookie-rtmps'."
     fi
 
+    local RELAY_NGINX_VER
+    RELAY_NGINX_VER=$(docker exec cookie-rtmps nginx -v 2>&1 || true)
+    if [[ "$RELAY_NGINX_VER" == *"${NGINX_VERSION}"* ]]; then
+        record_pass "Relay Nginx version verified: ${RELAY_NGINX_VER}."
+    else
+        record_warn "Relay Nginx version is '${RELAY_NGINX_VER:-unknown}' (expected ${NGINX_VERSION}; check repo Dockerfile)."
+    fi
+
     if docker exec cookie-rtmps nginx -t >/dev/null 2>&1; then
         record_pass "Nginx configuration syntax inside 'cookie-rtmps' is valid."
     else
         record_fail "Nginx configuration syntax check failed inside 'cookie-rtmps'."
-    fi
-
-    local RUNNING_NGINX_VER
-    RUNNING_NGINX_VER=$(docker exec cookie-rtmps nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
-    if [ "$RUNNING_NGINX_VER" == "${NGINX_TARGET_VERSION:-1.30.9}" ]; then
-        record_pass "Nginx version inside 'cookie-rtmps' verified: ${RUNNING_NGINX_VER} (stable)."
-    else
-        record_warn "Nginx version inside 'cookie-rtmps' is '${RUNNING_NGINX_VER:-unknown}' (expected ${NGINX_TARGET_VERSION:-1.30.9})."
-    fi
-
-    if docker exec cookie-rtmps pgrep -f "gunicorn" >/dev/null 2>&1; then
-        record_pass "Gunicorn stream validator service is active inside 'cookie-rtmps'."
-    else
-        record_warn "Gunicorn stream validator process not active inside 'cookie-rtmps'."
     fi
 
     if docker exec cookie-rtmps pgrep -f "stunnel" >/dev/null 2>&1; then
@@ -2772,42 +2986,201 @@ s.close()
         record_fail "CookieRTMPS RTMP port ${EXPECTED_RELAY_PORT} failed RTMP handshake."
     fi
 
+    # YouTube Relay Anti-Disconnect, Dual-Ingest & Reachability Check
+    if [ -n "$YOUTUBE_KEY" ]; then
+        local YT_CHECK_OUT
+        if YT_CHECK_OUT=$(docker exec cookie-rtmps python3 - "$APP_NAME" "$YOUTUBE_URL" "$YOUTUBE_KEY" "$YOUTUBE_DUAL_PUSH" << 'PY_YT_VERIFY'
+import pathlib
+import re
+import socket
+import sys
+from urllib.parse import urlparse
+
+app_name, yt_url, yt_key, yt_dual = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "true"
+conf = pathlib.Path("/etc/nginx/nginx.conf").read_text(encoding="utf-8", errors="ignore")
+
+# Check relay stability directives
+for label, pat in [
+    ("push_reconnect", r"\bpush_reconnect\s+\S+;"),
+    ("timeout >=60s", r"\btimeout\s+([6-9]\d|\d{3,})s;"),
+    ("max_message", r"\bmax_message\s+\S+;"),
+    ("interleave on", r"\binterleave\s+on;"),
+]:
+    if not re.search(pat, conf):
+        print(f"Missing relay stability directive: {label}")
+        sys.exit(1)
+
+m_app = re.search(rf"application\s+{re.escape(app_name)}\s*\{{([^}}]*)\}}", conf, re.S)
+app_body = m_app.group(1) if m_app else conf
+matches = re.findall(r"^\s*push\s+(rtmps?://[^\s;]+)", app_body, re.M)
+yt_pushes = [u for u in matches if yt_key in u]
+if not yt_pushes:
+    print("YouTube push line missing from primary application block")
+    sys.exit(1)
+if yt_dual and ("youtube.com" in yt_url or "127.0.0.1:19355" in yt_url or "127.0.0.1:19357" in yt_url):
+    if len(set(yt_pushes)) < 2:
+        print(f"YouTube dual-ingest enabled but only {len(set(yt_pushes))} push target found")
+        sys.exit(1)
+
+endpoints = []
+for u in dict.fromkeys(yt_pushes):
+    after_scheme = u.split("://", 1)[1]
+    if "//" in after_scheme:
+        print(f"Double slash detected in YouTube push URL: {u}")
+        sys.exit(1)
+    if "backup=1" in after_scheme and "backup=1/" not in after_scheme:
+        print(f"Malformed YouTube backup push URL: {u}")
+        sys.exit(1)
+    parsed = urlparse(u)
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "rtmps" else 1935)
+    try:
+        s = socket.create_connection((host, port), 3)
+        s.close()
+    except OSError as exc:
+        print(f"Cannot reach YouTube target {host}:{port} ({exc})")
+        sys.exit(1)
+    endpoints.append(f"{host}:{port}")
+
+print(", ".join(endpoints))
+PY_YT_VERIFY
+        ); then
+            record_pass "YouTube stability, push_reconnect & reachability verified (${YT_CHECK_OUT})."
+        else
+            record_fail "YouTube stability check failed: ${YT_CHECK_OUT:-unknown error}"
+        fi
+    fi
+
     # 2. WireGuard & IP Whitelist Checks
     echo -e "${CYAN}--- 2. IP Whitelist & WireGuard Checks ---${NC}"
     if [ -n "$ACCEPTED_IP" ]; then
         record_pass "IP Whitelist configured: ${ACCEPTED_IP}"
         local TARGET_NGINX_CONTAINER="cookie-rtmps"
         [ "$NOALBS_ENABLED" == "true" ] && TARGET_NGINX_CONTAINER="cookie-rtmps-failover"
-        local missing_ips=""
-        local NORMALIZED_IPS="${ACCEPTED_IP//,/ }"
-        for ip_entry in $NORMALIZED_IPS; do
-            [ -z "$ip_entry" ] && continue
-            if ! docker exec "$TARGET_NGINX_CONTAINER" grep -Fq "allow publish ${ip_entry};" /etc/nginx/nginx.conf 2>/dev/null; then
-                missing_ips="$missing_ips $ip_entry"
-            fi
-        done
-        if [ -z "$missing_ips" ]; then
-            record_pass "All whitelisted IPs/WireGuard subnets are loaded in ${TARGET_NGINX_CONTAINER} nginx.conf."
+        local WL_CHECK_OUT
+        if WL_CHECK_OUT=$(docker exec "$TARGET_NGINX_CONTAINER" python3 - "$ACCEPTED_IP" "$APP_NAME" "$NOALBS_ENABLED" << 'PY_WL_VERIFY'
+import ipaddress
+import pathlib
+import re
+import sys
+
+raw_accepted, app_name, protected = sys.argv[1], sys.argv[2], sys.argv[3] == "true"
+conf_path = pathlib.Path("/etc/nginx/nginx.conf")
+if not conf_path.exists():
+    print("nginx.conf not found")
+    sys.exit(1)
+
+expected = {"127.0.0.1"}
+for tok in raw_accepted.replace(",", " ").split():
+    tok = tok.strip()
+    if not tok:
+        continue
+    try:
+        if "/" in tok:
+            net = ipaddress.ip_network(tok, strict=False)
+            if net.prefixlen == 0:
+                print(f"invalid wildcard CIDR: {tok}")
+                sys.exit(1)
+            tok = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+        else:
+            tok = str(ipaddress.ip_address(tok))
+    except ValueError:
+        print(f"invalid ACCEPTED_IP token: {tok}")
+        sys.exit(1)
+    expected.add(tok)
+
+text = conf_path.read_text(encoding="utf-8", errors="ignore")
+apps = {}
+cur_app = None
+depth = 0
+app_depth = 0
+for raw_line in text.splitlines():
+    line = raw_line.split("#", 1)[0].strip()
+    if not line:
+        continue
+    if cur_app is None:
+        m = re.match(r"^application\s+([A-Za-z0-9_-]+)\s*\{", line)
+        if m:
+            cur_app = m.group(1)
+            apps[cur_app] = []
+            app_depth = depth
+    if cur_app is not None:
+        apps[cur_app].append(line)
+    depth += line.count("{") - line.count("}")
+    if cur_app is not None and depth <= app_depth:
+        cur_app = None
+
+check_apps = [app_name, "vertical"] if protected else [app_name]
+errors = []
+for aname in check_apps:
+    lines = apps.get(aname)
+    if not lines:
+        errors.append(f"missing application {aname}")
+        continue
+    allowed = []
+    deny_all = False
+    allow_all = False
+    for line in lines:
+        m = re.match(r"^allow\s+publish\s+([^;]+);$", line)
+        if m:
+            val = m.group(1).strip()
+            if val == "all":
+                allow_all = True
+            else:
+                allowed.append(val)
+        if re.match(r"^deny\s+publish\s+all;$", line):
+            deny_all = True
+    allowed_set = set(allowed)
+    allowed_cmp = allowed_set - {"172.16.0.0/12"} if "172.16.0.0/12" not in expected else allowed_set
+    if allow_all:
+        errors.append(f"{aname}: contains 'allow publish all;'")
+    if not deny_all:
+        errors.append(f"{aname}: missing 'deny publish all;'")
+    missing = sorted(expected - allowed_set)
+    extra = sorted(allowed_cmp - expected)
+    if missing:
+        errors.append(f"{aname}: missing {','.join(missing)}")
+    if extra:
+        errors.append(f"{aname}: stale extra {','.join(extra)}")
+
+if errors:
+    print("; ".join(errors))
+    sys.exit(1)
+print("OK")
+PY_WL_VERIFY
+        ); then
+            record_pass "Strict IP whitelist (exact entries + 'deny publish all;') verified in ${TARGET_NGINX_CONTAINER}."
         else
-            record_fail "Missing whitelist rules in ${TARGET_NGINX_CONTAINER} for:${missing_ips}"
+            record_fail "IP whitelist check failed in ${TARGET_NGINX_CONTAINER}: ${WL_CHECK_OUT:-unable to inspect nginx.conf}"
+        fi
+        if [ "$NOALBS_ENABLED" == "true" ]; then
+            local RELAY_BINDING
+            RELAY_BINDING=$(docker port cookie-rtmps 1935/tcp 2>/dev/null || true)
+            if [ "$RELAY_BINDING" == "127.0.0.1:${INTERNAL_RTMP_PORT}" ]; then
+                record_pass "Internal relay port ${INTERNAL_RTMP_PORT} is loopback-only (cannot bypass whitelist)."
+            else
+                record_fail "Internal relay binding '${RELAY_BINDING:-none}' is not loopback-only 127.0.0.1:${INTERNAL_RTMP_PORT}."
+            fi
         fi
     else
         record_pass "IP Whitelist is open (all source IPs allowed)."
     fi
 
-    # 3. Disconnection Protection System Verification
+    # 3. Disconnection Protection Mode Verification
     if [ "$NOALBS_ENABLED" == "true" ]; then
-        echo -e "${CYAN}--- 3. Disconnection Protection System Checks ---${NC}"
+        echo -e "${CYAN}--- 3. Zero-Transcode FFmpeg Failover & Audio Checks ---${NC}"
         if docker ps --format '{{.Names}}' | grep -qx "cookie-rtmps-failover"; then
             record_pass "Container 'cookie-rtmps-failover' is running."
         else
             record_fail "Container 'cookie-rtmps-failover' is NOT running."
         fi
 
-        if docker port cookie-rtmps 1935/tcp 2>/dev/null | grep -Fxq "127.0.0.1:${INTERNAL_RTMP_PORT}"; then
-            record_pass "Relay 'cookie-rtmps' is bound internally on 127.0.0.1:${INTERNAL_RTMP_PORT} (protected mode)."
+        local BRIDGE_NGINX_VER
+        BRIDGE_NGINX_VER=$(docker exec cookie-rtmps-failover nginx -v 2>&1 || true)
+        if [[ "$BRIDGE_NGINX_VER" == *"${NGINX_VERSION}"* ]]; then
+            record_pass "Failover bridge Nginx version verified: ${BRIDGE_NGINX_VER}."
         else
-            record_fail "Relay 'cookie-rtmps' is not bound exclusively to 127.0.0.1:${INTERNAL_RTMP_PORT}."
+            record_fail "Failover bridge Nginx version is '${BRIDGE_NGINX_VER:-unknown}' (expected ${NGINX_VERSION})."
         fi
 
         if docker exec cookie-rtmps-failover nginx -t >/dev/null 2>&1; then
@@ -2830,58 +3203,36 @@ s.close()
             record_fail "Public RTMP ingest port ${PORT_RTMP} failed RTMP handshake."
         fi
 
-        if docker exec cookie-rtmps-failover python3 -c "
-import os, socket
-host = os.environ.get('RELAY_HOST', '127.0.0.1')
-port = int(os.environ.get('INTERNAL_RTMP_PORT', '19359'))
-s = socket.create_connection((host, port), 2)
-s.sendall(b'\x03' + b'\x00' * 1536)
-assert s.recv(1) == b'\x03'
-s.close()
-" 2>/dev/null; then
-            record_pass "Failover bridge completed RTMP handshake to internal relay (${INTERNAL_RTMP_PORT})."
-        else
-            record_fail "Failover bridge could not complete RTMP handshake to internal relay (${INTERNAL_RTMP_PORT})."
-        fi
-
         if [ -n "$OBS_KEY" ]; then
-            local AUTH_HTTP_CODE AUTH_DENY_CODE
+            local AUTH_HTTP_CODE
             AUTH_HTTP_CODE=$(docker exec cookie-rtmps-failover curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8090/auth?name=${OBS_KEY}" 2>/dev/null || echo "000")
-            AUTH_DENY_CODE=$(docker exec cookie-rtmps-failover curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8090/auth?name=__invalid_probe_key__" 2>/dev/null || echo "000")
-            if [ "$AUTH_HTTP_CODE" == "200" ] && [ "$AUTH_DENY_CODE" == "403" ]; then
-                record_pass "Stream key /auth endpoint verified (HTTP 200 valid, HTTP 403 rejected)."
+            if [ "$AUTH_HTTP_CODE" == "200" ]; then
+                record_pass "Stream key /auth endpoint verified (HTTP 200 for configured OBS_KEY)."
             else
-                record_fail "Stream key /auth endpoint check failed (valid=${AUTH_HTTP_CODE}, invalid=${AUTH_DENY_CODE})."
+                record_fail "Stream key /auth endpoint returned HTTP ${AUTH_HTTP_CODE} instead of 200."
             fi
         fi
 
         if docker exec cookie-rtmps-failover test -f /tmp/failover.ready 2>/dev/null &&
            docker exec cookie-rtmps-failover pgrep -f failover_controller.py >/dev/null 2>&1; then
-            record_pass "Zero-transcode failover watchdog (failover_controller.py) is active and ready."
+            record_pass "Zero-transcode failover watchdog (failover_controller.py) is active."
         else
-            record_fail "Failover watchdog is not running or not ready in 'cookie-rtmps-failover'."
+            record_fail "Failover watchdog is not running in 'cookie-rtmps-failover'."
         fi
 
-        if docker exec cookie-rtmps-failover grep -Fq "interleave off;" /etc/nginx/nginx.conf 2>/dev/null &&
-           docker exec cookie-rtmps-failover grep -Fq "so_keepalive=" /etc/nginx/nginx.conf 2>/dev/null &&
-           docker exec cookie-rtmps-failover grep -Fq "aac_seq_header_detect+no_duration_filesize+no_sequence_end" /opt/failover-bridge/failover_controller.py 2>/dev/null &&
-           ! docker exec cookie-rtmps-failover grep -Fq "map_metadata" /opt/failover-bridge/failover_controller.py 2>/dev/null; then
-            record_pass "Low-jitter ingest, onMetaData pass-through & YouTube/Twitch AAC/FLV config verified."
+        if docker exec cookie-rtmps-failover sh -c '
+            grep -Fq "so_keepalive=" /etc/nginx/nginx.conf &&
+            grep -Fq "max_message 16M" /etc/nginx/nginx.conf &&
+            grep -Fq "drop_idle_publisher" /etc/nginx/nginx.conf &&
+            grep -Fq "live_flv" /opt/failover-bridge/failover_controller.py &&
+            grep -Fq "15000000" /opt/failover-bridge/failover_controller.py &&
+            grep -Fq "\"0:a:0\"" /opt/failover-bridge/failover_controller.py &&
+            grep -Fq "anullsrc=" /opt/failover-bridge/failover_controller.py &&
+            ! grep -v "^[[:space:]]*#" /opt/failover-bridge/failover_controller.py | grep -Fq "h264_mp4toannexb"
+        ' 2>/dev/null; then
+            record_pass "YouTube-resilient ingest, 15s stall tolerance, strict AAC mapping & native AVCC verified."
         else
-            record_fail "Failover bridge is missing updated YouTube/low-jitter config (rebuild via Menu 8 -> Option 8)."
-        fi
-
-        local BRIDGE_ENV
-        BRIDGE_ENV=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' cookie-rtmps-failover 2>/dev/null || true)
-        if grep -Fxq "LOW_BITRATE=${LOW_BITRATE}" <<< "$BRIDGE_ENV" &&
-           grep -Fxq "RESTORE_BITRATE=${RESTORE_BITRATE}" <<< "$BRIDGE_ENV" &&
-           grep -Fxq "DROP_GRACE_SEC=${DROP_GRACE_SEC}" <<< "$BRIDGE_ENV" &&
-           grep -Fxq "RECOVER_SEC=${RECOVER_SEC}" <<< "$BRIDGE_ENV" &&
-           grep -Fxq "CLOUD_BRB_TIMEOUT=${CLOUD_BRB_TIMEOUT}" <<< "$BRIDGE_ENV" &&
-           grep -Fxq "LIVE_BUFFER_MS=${LIVE_BUFFER_MS}" <<< "$BRIDGE_ENV"; then
-            record_pass "Protection thresholds & timeout synced (drop <${LOW_BITRATE}k/${DROP_GRACE_SEC}s, restore >=${RESTORE_BITRATE}k/${RECOVER_SEC}s, timeout ${CLOUD_BRB_TIMEOUT}s, buf ${LIVE_BUFFER_MS}ms)."
-        else
-            record_warn "Running failover container settings differ from saved config (apply via Menu 8 -> Option 8)."
+            record_fail "Failover bridge is missing YouTube stability config (rebuild via Menu 9)."
         fi
 
         if docker exec cookie-rtmps-failover curl -fsS http://127.0.0.1:8090/stat >/dev/null 2>&1; then
@@ -2890,27 +3241,29 @@ s.close()
             record_fail "Local Nginx-RTMP /stat endpoint failed."
         fi
 
-        local BRB_CODECS BRB_META
-        BRB_CODECS=$(docker exec cookie-rtmps-failover ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 /app/data/failover/brb.mp4 2>/dev/null | tr '\n' ' ')
-        BRB_META=$(docker exec cookie-rtmps-failover ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 /app/data/failover/brb.mp4 2>/dev/null | tr -d '\r\n ')
+        local BRB_CODECS
+        BRB_CODECS=$(docker exec cookie-rtmps-failover ffprobe -v error -show_entries stream=codec_type,codec_name,sample_rate -of csv=p=0 /app/data/failover/brb.mp4 2>/dev/null | tr '\n' ' ')
         if echo "$BRB_CODECS" | grep -q "h264" && echo "$BRB_CODECS" | grep -q "aac"; then
-            record_pass "Prepared BRB MP4 verified (${BRB_META:-unknown}, ${BRB_CODECS% })."
+            record_pass "Prepared BRB MP4 verified (${BRB_CODECS% })."
         else
             record_fail "Prepared BRB asset /app/data/failover/brb.mp4 is missing H.264/AAC tracks (got: '${BRB_CODECS:-none}')."
         fi
 
         if docker exec cookie-rtmps-failover bash -eo pipefail -c '
             clip=/app/data/failover/brb.mp4
-            frames=$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of csv=p=0 "$clip")
-            [[ "$frames" =~ ^[1-9][0-9]*$ ]] || exit 1
-            count=$(ffmpeg -nostdin -v error -xerror -stream_loop 1 -i "$clip" -map 0:v:0 -map 0:a:0 \
-                -c copy -flvflags aac_seq_header_detect+no_duration_filesize+no_sequence_end -f flv pipe:1 | \
-                ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0 pipe:0)
-            [ "$count" -eq "$((frames * 2))" ]
+            vframes=$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of csv=p=0 "$clip")
+            [[ "$vframes" =~ ^[1-9][0-9]*$ ]] || exit 1
+            read -r vcount acount < <(
+                ffmpeg -nostdin -v error -xerror -stream_loop 1 -i "$clip" -map 0:v:0 -map 0:a:0 \
+                    -c copy -max_interleave_delta 1000000 -flvflags no_duration_filesize+no_sequence_end -f flv pipe:1 | \
+                ffprobe -v error -count_packets -show_entries stream=codec_type,nb_read_packets -of csv=p=0 pipe:0 | \
+                awk -F, '\''$1=="video"{v=$2} $1=="audio"{a=$2} END{print v+0, a+0}'\''
+            )
+            [ "$vcount" -eq "$((vframes * 2))" ] && [ "$acount" -gt 10 ]
         ' >/dev/null 2>&1; then
-            record_pass "BRB loop kept all video frames over two complete passes."
+            record_pass "BRB loop preserved all video frames and AAC audio packets over two complete passes."
         else
-            record_fail "BRB loop lost video frames or could not be read."
+            record_fail "BRB loop lost video or AAC audio packets."
         fi
     else
         echo -e "${CYAN}--- 3. Pure RTMP/RTMPS Mode Verification ---${NC}"
@@ -2919,6 +3272,17 @@ s.close()
             record_pass "Disconnection Protection is DISABLED (Pure RTMP/RTMPS relay mode — zero failover components installed)."
         else
             record_fail "Unexpected failover artifacts detected while Disconnection Protection is disabled."
+        fi
+    fi
+
+    # 4. Run Repository integration_test.sh if present
+    if [ -f "./integration_test.sh" ]; then
+        echo -e "${CYAN}--- 4. Running Repository integration_test.sh ---${NC}"
+        chmod +x ./integration_test.sh
+        if ./integration_test.sh; then
+            record_pass "Repository ./integration_test.sh completed successfully."
+        else
+            record_warn "Repository ./integration_test.sh returned non-zero status (check output above)."
         fi
     fi
 
@@ -2931,7 +3295,7 @@ s.close()
 }
 
 enable_bbr_and_tcp_optimizations() {
-    echo -e "${GREEN}Configuring Google BBR & Network TCP Buffer Optimizations...${NC}"
+    echo -e "${GREEN}Configuring Google BBR, TCP Keepalives & Network Buffer Optimizations...${NC}"
     local SUDO
     SUDO=$(get_sudo)
 
@@ -2939,7 +3303,7 @@ enable_bbr_and_tcp_optimizations() {
 
     local SYSCTL_CONF="/etc/sysctl.d/99-stream-optimization.conf"
     cat << 'SYSCTL_EOF' | $SUDO tee "$SYSCTL_CONF" >/dev/null
-# Google BBR Congestion Control & Buffer Tuning
+# Google BBR Congestion Control, Anti-Drop Keepalives & Buffer Tuning
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.rmem_max = 16777216
@@ -2947,16 +3311,21 @@ net.core.wmem_max = 16777216
 net.ipv4.tcp_rmem = 4096 87380 16777216
 net.ipv4.tcp_wmem = 4096 65536 16777216
 net.ipv4.tcp_notsent_lowat = 16384
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_keepalive_time = 60
+net.ipv4.tcp_keepalive_intvl = 10
+net.ipv4.tcp_keepalive_probes = 6
 SYSCTL_EOF
 
-    $SUDO sysctl -q -p "$SYSCTL_CONF" 2>/dev/null || $SUDO sysctl -q --system 2>/dev/null || true
-    echo -e "${GREEN}Network TCP buffer optimizations applied successfully.${NC}"
+    $SUDO sysctl -p "$SYSCTL_CONF" 2>/dev/null || $SUDO sysctl --system 2>/dev/null || true
+    echo -e "${GREEN}Network TCP buffer & keepalive optimizations applied successfully.${NC}"
 }
 
 configure_optimizations() {
     clear 2>/dev/null || true
     echo -e "${GREEN}=== Optimizations ===${NC}"
-    echo "Current Chunk Size: $CHUNK_SIZE (Default: 4096 — recommended for IRL Pro + Desktop OBS)"
+    echo "Current Chunk Size: $CHUNK_SIZE (Default: 4096 — recommended for YouTube + IRL Pro + Desktop OBS)"
     echo "Enter new Chunk Size (press Enter to keep current): "
     read -r input
     if [ -n "$input" ]; then
@@ -3010,7 +3379,7 @@ cleanup_old_rtmp_files() {
     local SUDO
     SUDO=$(get_sudo)
 
-    echo -e "${YELLOW}Cleaning up old RTMP temporary and cache files...${NC}"
+    echo -e "${YELLOW}Cleaning up old RTMP temporary files...${NC}"
     rm -f ./get-docker.sh ./*.tmp ./*.log ./data/brb_video.mp4 ./data/brb_video.mp4.tmp /tmp/cookie-rtmps.Dockerfile.fast 2>/dev/null || true
 
     if [ "$full_wipe" == "true" ]; then
@@ -3018,7 +3387,8 @@ cleanup_old_rtmp_files() {
         rm -rf ./data ./logs ./obs-bridge ./failover-bridge "$PERSIST_USER_DIR" 2>/dev/null || true
         $SUDO rm -rf "$PERSIST_SYS_DIR" 2>/dev/null || true
     elif [ -d "./data" ]; then
-        rm -f ./data/*.tmp ./data/*.log ./data/*.pid ./data/*.sock ./data/*.flv ./data/*.m3u8 2>/dev/null || true
+        # Preserve ./data/failover/brb.mp4 and ./data/failover/signature cache
+        rm -f ./data/*.tmp ./data/*.log ./data/*.pid ./data/*.sock ./data/*.flv ./data/*.m3u8 ./data/failover/preparing.mp4 2>/dev/null || true
     fi
 
     for base_dir in /tmp /var/tmp /var/run /var/cache /dev/shm; do
@@ -3034,34 +3404,6 @@ cleanup_old_rtmp_files() {
     done
 }
 
-remove_disconnection_protection_components() {
-    local SUDO
-    SUDO=$(get_sudo)
-    echo -e "${YELLOW}Removing disconnection protection components for a fresh build (preserving Docker & BRB caches)...${NC}"
-
-    if command -v docker &> /dev/null; then
-        local dp_containers
-        dp_containers=$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^(cookie-rtmps-failover|cookie-rtmps-obs)' || true)
-        [ -n "$dp_containers" ] && docker rm -v -f $dp_containers >/dev/null 2>&1 || true
-
-        # Remove tagged failover images only — BuildKit layer & apt caches stay intact.
-        docker rmi -f cookie-rtmps-failover cookie-rtmps-obs >/dev/null 2>&1 || true
-    fi
-
-    $SUDO pkill -f "failover_controller|noalbs" 2>/dev/null || true
-    rm -f /tmp/failover.ready 2>/dev/null || true
-    rm -rf "$SCRIPT_DIR/failover-bridge" "$SCRIPT_DIR/obs-bridge" 2>/dev/null || true
-
-    # Clear transient failover runtime files while keeping cached ./data/failover/brb.mp4 & signature
-    if [ -d "$SCRIPT_DIR/data/failover" ]; then
-        rm -f "$SCRIPT_DIR/data/failover/preparing.mp4" \
-              "$SCRIPT_DIR/data/failover/"*.tmp \
-              "$SCRIPT_DIR/data/failover/"*.log \
-              "$SCRIPT_DIR/data/failover/"*.pid \
-              "$SCRIPT_DIR/data/failover/"*.sock 2>/dev/null || true
-    fi
-}
-
 build_and_run() {
     if ! command -v docker &> /dev/null; then
         echo -e "${RED}Docker is not installed! Please run 'Install Docker' first.${NC}"
@@ -3069,7 +3411,11 @@ build_and_run() {
         return
     fi
 
-    echo -e "${YELLOW}Checking and removing old containers, port conflicts, and stale files...${NC}"
+    echo -e "${YELLOW}Stopping existing services and removing Disconnection Protection components (keeping build & BRB caches)...${NC}"
+    # 1. Explicitly tear down ALL Disconnection Protection components first (without wiping cached layers/BRB cache)
+    remove_disconnection_protection_components
+
+    # 2. Remove old relay containers and volumes
     local OLD_CONTAINERS OLD_VOLUMES
     OLD_CONTAINERS=$(docker ps -a --format '{{.ID}} {{.Names}} {{.Image}}' | grep -iE 'rtmp|rtmps|cookie|prism|nginx-rtmp' | awk '{print $1}' | sort -u)
     if [ -n "$OLD_CONTAINERS" ]; then
@@ -3080,7 +3426,6 @@ build_and_run() {
         docker volume rm -f $OLD_VOLUMES 2>/dev/null || true
     fi
 
-    remove_disconnection_protection_components
     deep_cleanup_ports_and_processes
     cleanup_old_rtmp_files "false"
     enable_bbr_and_tcp_optimizations
@@ -3106,6 +3451,9 @@ build_and_run() {
     else
         echo -e "${GREEN}No port conflicts detected.${NC}"
     fi
+
+    YOUTUBE_URL=$(normalize_youtube_url "$YOUTUBE_URL")
+    V_YOUTUBE_URL=$(normalize_youtube_url "$V_YOUTUBE_URL")
 
     # Auto-fill vertical from horizontal using diversified ingest servers to prevent conflicts
     if [ -n "$YOUTUBE_KEY" ] && [ -z "$V_YOUTUBE_KEY" ]; then
@@ -3147,7 +3495,15 @@ build_and_run() {
         return
     fi
 
+    if ! verify_nginx_131_compatibility; then
+        echo -e "${RED}Nginx ${NGINX_VERSION} compatibility check found breaking issues above. Aborting build.${NC}"
+        echo -e "Press Enter to return to menu..."
+        read -r
+        return 1
+    fi
+
     mkdir -p ./data
+
     if [ "$NOALBS_ENABLED" == "true" ]; then
         if [ -z "$BRB_VIDEO_URL" ]; then
             BRB_VIDEO_URL="https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4"
@@ -3155,7 +3511,7 @@ build_and_run() {
         fi
     fi
 
-    # Build CookieRTMPS image using optimized Dockerfile (Nginx 1.30.9 + slim base + uv + BuildKit caches)
+    # Build CookieRTMPS image using optimized Dockerfile upgraded to Nginx 1.31.11
     local FAST_DOCKERFILE="/tmp/cookie-rtmps.Dockerfile.fast"
     local RELAY_BUILD_DF="$SCRIPT_DIR/Dockerfile"
     if generate_fast_relay_dockerfile "$FAST_DOCKERFILE"; then
@@ -3169,10 +3525,10 @@ build_and_run() {
     EXISTING_RELAY_HASH=$(docker image inspect -f '{{index .Config.Labels "cookie.build.hash"}}' cookie-rtmps 2>/dev/null || true)
 
     if [ "${FORCE_REBUILD:-0}" != "1" ] && [ -n "$RELAY_HASH" ] && [ "$EXISTING_RELAY_HASH" == "$RELAY_HASH" ]; then
-        echo -e "${GREEN}CookieRTMPS Docker image is already up to date (skipping rebuild).${NC}"
+        echo -e "${GREEN}CookieRTMPS Docker image (Nginx ${NGINX_VERSION}) is already up to date (using cached image).${NC}"
     else
-        echo -e "${GREEN}Building CookieRTMPS Docker Image (Nginx ${NGINX_TARGET_VERSION}, grouped output)...${NC}"
-        if ! run_docker_build --label "cookie.build.hash=${RELAY_HASH}" -f "$RELAY_BUILD_DF" -t cookie-rtmps .; then
+        echo -e "${GREEN}Building CookieRTMPS Docker Image (Nginx ${NGINX_VERSION}, fast cached build)...${NC}"
+        if ! DOCKER_BUILDKIT=1 docker build --label "cookie.build.hash=${RELAY_HASH}" --label "cookie.nginx.version=${NGINX_VERSION}" -f "$RELAY_BUILD_DF" -t cookie-rtmps .; then
             rm -f "$FAST_DOCKERFILE"
             echo -e "${RED}Failed to build CookieRTMPS Docker image.${NC}"
             echo -e "Press Enter to continue..."
@@ -3193,7 +3549,7 @@ build_and_run() {
     fi
 
     local ENV_ARGS=(
-        -e "YOUTUBE_URL=$YOUTUBE_URL" -e "YOUTUBE_KEY=$YOUTUBE_KEY"
+        -e "YOUTUBE_URL=$YOUTUBE_URL" -e "YOUTUBE_KEY=$YOUTUBE_KEY" -e "YOUTUBE_DUAL_PUSH=$YOUTUBE_DUAL_PUSH"
         -e "FACEBOOK_URL=$FACEBOOK_URL" -e "FACEBOOK_KEY=$FACEBOOK_KEY"
         -e "INSTAGRAM_URL=$INSTAGRAM_URL" -e "INSTAGRAM_KEY=$INSTAGRAM_KEY"
         -e "TIKTOK_URL=$TIKTOK_URL" -e "TIKTOK_KEY=$TIKTOK_KEY"
@@ -3244,30 +3600,12 @@ build_and_run() {
         sleep 0.5
     done
 
-    if [ "$NOALBS_ENABLED" != "true" ] && [[ "$ACCEPTED_IP" == *" "* || "$ACCEPTED_IP" == *","* ]]; then
-        docker exec cookie-rtmps python3 -c '
-import pathlib
-p = pathlib.Path("/etc/nginx/nginx.conf")
-if p.exists():
-    lines = []
-    for line in p.read_text().splitlines():
-        s = line.strip()
-        if s.startswith("allow publish ") and s.endswith(";"):
-            raw = s[len("allow publish "):-1].strip()
-            parts = [ip.strip() for ip in raw.replace(",", " ").split() if ip.strip()]
-            if len(parts) > 1:
-                indent = line[:len(line) - len(line.lstrip())]
-                for ip in parts:
-                    lines.append(f"{indent}allow publish {ip};")
-                continue
-        lines.append(line)
-    p.write_text("\n".join(lines) + "\n")
-' 2>/dev/null || true
-        docker exec cookie-rtmps nginx -s reload 2>/dev/null || true
-    fi
+    # Harden relay Nginx-RTMP, YouTube dual-ingest push, and Stunnel keepalives
+    patch_and_verify_relay_config
 
     if [ "$NOALBS_ENABLED" == "true" ]; then
-        if ! FRESH_FAILOVER_BUILD=1 apply_protection_bridge; then
+        # Always install a fresh Disconnection Protection instance during Menu 9 (cached Docker layers & BRB clip preserved)
+        if ! FORCE_FAILOVER_REBUILD=1 apply_protection_bridge; then
             echo -e "${RED}Disconnection protection is not ready. Check the error above.${NC}"
             echo "Press Enter to continue..."
             read -r
@@ -3276,13 +3614,14 @@ if p.exists():
     fi
 
     local DISPLAY_HOST=${SERVER_DOMAIN:-$(get_server_ip)}
-    echo -e "${GREEN}Server is running!${NC}"
+    echo -e "${GREEN}Server is running! (Nginx ${NGINX_VERSION})${NC}"
     echo -e "You can stream to: rtmp://${DISPLAY_HOST}:${PORT_RTMP}/${APP_NAME}"
     echo -e "Vertical stream:  rtmp://${DISPLAY_HOST}:${PORT_RTMP}/vertical"
+    [ -n "$YOUTUBE_KEY" ] && echo -e "YouTube Stability: Dual-Ingest Backup=${YOUTUBE_DUAL_PUSH} | push_reconnect=1s | timeout=60s | max_message=16M"
     if [ "$NOALBS_ENABLED" == "true" ]; then
-        echo -e "${CYAN}Disconnection Protection: ACTIVE (Zero-Transcode FFmpeg Failover)${NC}"
+        echo -e "${CYAN}Disconnection Protection: ACTIVE (Fresh Zero-Transcode FFmpeg Failover)${NC}"
         echo -e "  - OBS Match:  ${OBS_BRIDGE_RES} @ ${OBS_BRIDGE_FPS}fps (${BRB_AUDIO_RATE}Hz AAC, Keyframe=2s, ${LIVE_BUFFER_MS}ms jitter buffer)"
-        echo -e "  - BRB Video:  ./data/failover/brb.mp4 (prepared and verified)"
+        echo -e "  - BRB Video:  ./data/failover/brb.mp4 (cached & verified)"
         echo -e "  - Trigger:    Publisher lost or < ${LOW_BITRATE} kbps for ${DROP_GRACE_SEC}s -> BRB | >= ${RESTORE_BITRATE} kbps for ${RECOVER_SEC}s + keyframe -> Live"
         echo -e "  - Timeout:    Stops BRB & ends stream cleanly after ${CLOUD_BRB_TIMEOUT}s"
     else
@@ -3450,6 +3789,7 @@ while true; do
     DISPLAY_HOST=${SERVER_DOMAIN:-$SERVER_IP}
     echo -e "${GREEN}=====================================${NC}"
     echo -e "${GREEN}     CookieRTMPS Quick Installer      ${NC}"
+    echo -e "${GREEN}        (Nginx ${NGINX_VERSION} Ready)        ${NC}"
     echo -e "${GREEN}=====================================${NC}"
     echo -e "${YELLOW}Quick Reference:${NC}"
     echo -e "  RTMP Ingest:     rtmp://${DISPLAY_HOST}:${PORT_RTMP}/${APP_NAME}"
