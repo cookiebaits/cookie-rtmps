@@ -5,19 +5,16 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR" || exit 1
 
-# Pinned Latest Module Targets (Verified Dec 2026)
 NGINX_VERSION="1.31.11"
 NGINX_SHA256="70a9423c0adb82c6092ce2aed7b724c0fb5a50ca15749b1be36f5d76eb19915e"
 DEBIAN_BASE_IMAGE="debian:trixie-slim"
 
-# Colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
-# Default values
 YOUTUBE_URL="rtmp://a.rtmp.youtube.com/live2/"
 YOUTUBE_KEY=""
 YOUTUBE_DUAL_PUSH="true"
@@ -41,7 +38,6 @@ TROVO_KEY=""
 RTMP1_URL=""
 RTMP1_KEY=""
 
-# Vertical Defaults
 V_YOUTUBE_URL="rtmp://a.rtmp.youtube.com/live2/"
 V_YOUTUBE_KEY=""
 V_TWITCH_URL="rtmp://127.0.0.1:19353/app/"
@@ -67,11 +63,9 @@ ACCEPTED_IP=""
 SERVER_DOMAIN=""
 CHUNK_SIZE="4096"
 
-# Host Port Settings
 PORT_RTMP="1935"
 INTERNAL_RTMP_PORT="19359"
 
-# Zero-Transcode FFmpeg Disconnection Protection Settings (Disabled by default)
 NOALBS_ENABLED="false"
 CLOUD_BRB="false"
 BRB_VIDEO_URL="https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4"
@@ -211,7 +205,6 @@ sync_and_preserve_installation() {
         found_config="$CONFIG_FILE"
     fi
 
-    # Normalize defaults
     [ -z "$YOUTUBE_DUAL_PUSH" ] && YOUTUBE_DUAL_PUSH="true"
     [ -z "$LOW_BITRATE" ] && LOW_BITRATE="400"
     [ -z "$RESTORE_BITRATE" ] && RESTORE_BITRATE="400"
@@ -1255,6 +1248,8 @@ src_path = pathlib.Path(sys.argv[1])
 out_path = pathlib.Path(sys.argv[2])
 target_nginx = sys.argv[3]
 raw_lines = src_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+full_src_text = "\n".join(raw_lines)
+already_has_speedup = "/etc/apt/apt.conf.d/99fast" in full_src_text
 
 blocks = []
 buf = []
@@ -1267,8 +1262,6 @@ for line in raw_lines:
 if buf:
     blocks.append(buf)
 
-# Global IPv4 preference (fixes pip3/curl IPv6 hangs), dpkg speedups,
-# BuildKit-compatible apt/pip cache retention, and Python 3.13 binary wheels.
 speedup_lines = [
     "ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 PIP_CACHE_DIR=/root/.cache/pip PIP_PREFER_BINARY=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_DEFAULT_TIMEOUT=30 PIP_RETRIES=3 PIP_PROGRESS_BAR=off",
     "RUN rm -f /etc/apt/apt.conf.d/docker-clean \\",
@@ -1289,20 +1282,19 @@ safe_cc_flags = (
     "-O2 -Wno-error -Wno-implicit-fallthrough -Wno-cast-function-type "
     "-Wno-incompatible-pointer-types -Wno-int-conversion -Wno-calloc-transposed-args"
 )
-fast_pip_flags = "--prefer-binary --timeout 30 --retries 3 --progress-bar off"
 
-# Detect if the source Dockerfile downloads a legacy arut/nginx-rtmp-module tag so paths stay aligned
-full_src_text = "\n".join(raw_lines)
 legacy_rtmp_tags = sorted(set(m.group(2) for m in rtmp_old_tag_re.finditer(full_src_text)))
 
 
 def inject_fast_pip_flags(text):
     if not pip_cmd_re.search(text):
         return text
-    # Strip --no-cache-dir so BuildKit's /root/.cache/pip mount caches wheels across rebuilds
     text = re.sub(r"\s--no-cache-dir\b", "", text)
+    # Always enforce --ignore-installed so Debian apt Python packages (e.g. python3-requests) never fail pip uninstall
+    if "--ignore-installed" not in text:
+        text = pip_cmd_re.sub(lambda m: f"{m.group(0)} --ignore-installed", text)
     if "--prefer-binary" not in text:
-        text = pip_cmd_re.sub(lambda m: f"{m.group(0)} {fast_pip_flags}", text)
+        text = pip_cmd_re.sub(lambda m: f"{m.group(0)} --prefer-binary --timeout 30 --retries 3 --progress-bar off", text)
     return text
 
 
@@ -1319,7 +1311,6 @@ def attach_cache_mounts(lines_in):
     has_pip = bool(pip_cmd_re.search(joined))
     if has_apt:
         mounts.append("--mount=type=cache,target=/var/cache/apt,sharing=locked")
-        # Keep .deb cache intact inside BuildKit mount (mount is never committed to final image)
         joined = re.sub(r"\s*&&\s*apt(?:-get)?\s+clean\b", "", joined)
         lines_in = joined.splitlines()
         first = lines_in[0]
@@ -1334,7 +1325,6 @@ def attach_cache_mounts(lines_in):
 
 def upgrade_block_for_latest_modules(lines_in, is_trixie_stage):
     text = "\n".join(lines_in)
-    # 1. Pin Nginx to latest 1.31.11 over HTTPS
     text = re.sub(
         r"((?:ARG|ENV)\s+NGINX_VERSION[=\s]+)[\"']?\d+\.\d+\.\d+[\"']?",
         rf"\g<1>{target_nginx}",
@@ -1348,19 +1338,16 @@ def upgrade_block_for_latest_modules(lines_in, is_trixie_stage):
     text = re.sub(r"http://nginx\.org/download/", "https://nginx.org/download/", text)
     text = re.sub(r"\bnginx-\d+\.\d+\.\d+\b", f"nginx-{target_nginx}", text)
 
-    # 2. Upgrade legacy arut/nginx-rtmp-module v1.2.x tag downloads to master consistently
     if legacy_rtmp_tags:
         text = rtmp_old_tag_re.sub(r"\g<1>refs/heads/master.tar.gz", text)
         for old_tag in legacy_rtmp_tags:
             text = text.replace(f"nginx-rtmp-module-{old_tag}", "nginx-rtmp-module-master")
 
-    # 3. Debian 13 (Trixie) package transitions: PCRE2 + libssl3t64
     if "libpcre3-dev" in text and "libpcre2-dev" not in text:
         text = text.replace("libpcre3-dev", "libpcre3-dev libpcre2-dev")
     if is_trixie_stage and re.search(r"\bapt(?:-get)?\b", text):
         text = re.sub(r"\blibssl3\b", "libssl3t64", text)
 
-    # 4. GCC 14-safe flags for Nginx + nginx-rtmp-module
     if "./configure" in text:
         if "--with-cc-opt=" in text:
             if "-Wno-incompatible-pointer-types" not in text:
@@ -1404,7 +1391,7 @@ for block in blocks:
     if upper_joined.startswith("FROM "):
         is_trixie_stage = bool(re.search(r"\b(trixie|forky|sid)\b", joined, re.I))
         out_lines.extend(block)
-        if not re.match(r"^FROM\s+scratch\b", joined, re.I):
+        if not already_has_speedup and not re.match(r"^FROM\s+scratch\b", joined, re.I):
             out_lines.extend(speedup_lines)
         continue
 
@@ -1468,16 +1455,11 @@ remove_disconnection_protection_components() {
         if [ -n "$dp_containers" ]; then
             docker rm -v -f $dp_containers >/dev/null 2>&1 || true
         fi
-        # Remove only the final image tags so Docker BuildKit keeps heavy apt/Nginx/tarball caches.
         docker rmi -f cookie-rtmps-failover cookie-rtmps-obs >/dev/null 2>&1 || true
     fi
 
     $SUDO pkill -f "failover_controller\.py" 2>/dev/null || true
-
-    # Remove generated bridge directories so a fresh copy is built when enabled.
     rm -rf "$SCRIPT_DIR/failover-bridge" "$SCRIPT_DIR/obs-bridge" 2>/dev/null || true
-
-    # Remove only transient failover temp files — KEEP ./data/failover/brb.mp4 and ./data/failover/signature!
     rm -f "$SCRIPT_DIR/data/failover/preparing.mp4" /tmp/failover.ready /tmp/brb-input 2>/dev/null || true
 }
 
@@ -1485,9 +1467,6 @@ generate_ffmpeg_failover_bridge() {
     local BRIDGE_DIR="$SCRIPT_DIR/failover-bridge"
     mkdir -p "$BRIDGE_DIR" || return 1
 
-    # Multi-stage Debian 13 (Trixie) build: Nginx 1.31.11 + latest arut/nginx-rtmp-module (master)
-    # + FFmpeg 7.1 + Python 3.13 + OpenSSL 3.5 (libssl3t64).
-    # BuildKit cache mounts preserve apt packages & verified source tarballs with zero image bloat.
     cat << DOCKERFILE_EOF > "$BRIDGE_DIR/Dockerfile"
 FROM ${DEBIAN_BASE_IMAGE} AS nginx-builder
 
@@ -1591,7 +1570,6 @@ INTERNAL_RTMP_PORT = os.environ.get("INTERNAL_RTMP_PORT", "19359")
 ACCEPTED_IP = os.environ.get("ACCEPTED_IP", "").strip()
 RELAY_HOST = os.environ.get("RELAY_HOST", "127.0.0.1")
 
-# Cap chunk_size at 4096 for strict YouTube Live stability.
 try:
     CHUNK_SIZE = str(min(4096, max(128, int(os.environ.get("CHUNK_SIZE", "4096")))))
 except ValueError:
@@ -1795,7 +1773,6 @@ PUB_PROBE = ["-analyzeduration", "2500000", "-probesize", "5000000"]
 
 
 def _drain_stderr(label, proc):
-    """Log FFmpeg warnings/errors without blocking subprocess pipes."""
     stream = proc.stderr
     if not stream:
         return
@@ -1913,7 +1890,6 @@ def _amf0_read_value(data, pos):
 
 
 def parse_metadata_tag(tag):
-    """Normalize an FLV onMetaData script tag and extract key stream fields."""
     if len(tag) < 15:
         return None, {}
     payload = bytes(tag[11:-4])
@@ -2004,7 +1980,6 @@ def stop(proc):
 
 
 class Reader:
-    """One non-blocking FLV pipe per input source."""
     def __init__(self, label, source):
         self.label = label
         cmd = FF + source + READ_COPY + ["pipe:1"]
@@ -2094,7 +2069,6 @@ class Reader:
 
 
 class Publisher:
-    """Single persistent RTMP output connection across LIVE <-> BRB switches."""
     def __init__(self, audio, metadata=None, frame_ms=DEFAULT_FRAME_MS):
         if audio:
             pub_out = [
@@ -2595,7 +2569,6 @@ if [ "$(cat "$STAMP" 2>/dev/null || true)" != "$SIG" ] || ! validate_clip "$BRB"
     W=${RES%x*}
     H=${RES#*x}
     GOP=$((10#$FPS * 2))
-    # Modern FFmpeg 7.1+ flag (-fps_mode cfr replaces deprecated/removed -vsync cfr)
     ffmpeg -nostdin -y -hide_banner -loglevel error -xerror -i "$RAW_INPUT" "${AUDIO[@]}" \
         -vf "scale=$W:$H:force_original_aspect_ratio=decrease,pad=$W:$H:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=$FPS" \
         -fps_mode cfr -r "$FPS" \
@@ -2864,8 +2837,6 @@ if stunnel_conf and (need_19355 or need_19357):
 PY_RELAY_PATCH
 }
 
-# Updating an existing protected installation must never rebuild, stop, or rebind
-# cookie-rtmps. The original full installer can also call this after starting it.
 apply_protection_bridge() {
     local bridge=cookie-rtmps-failover previous="" old_running="" new_id=""
     local ff_hash old_hash host=127.0.0.1 opt relay_settings
@@ -3012,7 +2983,6 @@ run_full_integration_tests() {
         return 1
     fi
 
-    # 1. Core CookieRTMPS Relay Container Checks
     echo -e "${CYAN}--- 1. Core RTMP/RTMPS Relay & Module Version Checks ---${NC}"
     if docker ps --format '{{.Names}}' | grep -qx "cookie-rtmps"; then
         record_pass "Container 'cookie-rtmps' is running."
@@ -3071,7 +3041,6 @@ s.close()
         record_fail "CookieRTMPS RTMP port ${EXPECTED_RELAY_PORT} failed RTMP handshake."
     fi
 
-    # YouTube Relay Anti-Disconnect, Dual-Ingest & Reachability Check
     if [ -n "$YOUTUBE_KEY" ]; then
         local YT_CHECK_OUT
         if YT_CHECK_OUT=$(docker exec cookie-rtmps python3 - "$APP_NAME" "$YOUTUBE_URL" "$YOUTUBE_KEY" "$YOUTUBE_DUAL_PUSH" << 'PY_YT_VERIFY'
@@ -3135,7 +3104,6 @@ PY_YT_VERIFY
         fi
     fi
 
-    # 2. WireGuard & IP Whitelist Checks
     echo -e "${CYAN}--- 2. IP Whitelist & WireGuard Checks ---${NC}"
     if [ -n "$ACCEPTED_IP" ]; then
         record_pass "IP Whitelist configured: ${ACCEPTED_IP}"
@@ -3250,7 +3218,6 @@ PY_WL_VERIFY
         record_pass "IP Whitelist is open (all source IPs allowed)."
     fi
 
-    # 3. Disconnection Protection Mode Verification
     if [ "$NOALBS_ENABLED" == "true" ]; then
         echo -e "${CYAN}--- 3. Zero-Transcode FFmpeg Failover & Module Checks ---${NC}"
         if docker ps --format '{{.Names}}' | grep -qx "cookie-rtmps-failover"; then
@@ -3362,7 +3329,6 @@ s.close()
         fi
     fi
 
-    # 4. Run Repository integration_test.sh if present
     if [ -f "./integration_test.sh" ]; then
         echo -e "${CYAN}--- 4. Running Repository integration_test.sh ---${NC}"
         chmod +x ./integration_test.sh
@@ -3390,7 +3356,6 @@ enable_bbr_and_tcp_optimizations() {
 
     local SYSCTL_CONF="/etc/sysctl.d/99-stream-optimization.conf"
     cat << 'SYSCTL_EOF' | $SUDO tee "$SYSCTL_CONF" >/dev/null
-# Google BBR Congestion Control, Anti-Drop Keepalives & Buffer Tuning
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.rmem_max = 16777216
@@ -3594,7 +3559,6 @@ build_and_run() {
         fi
     fi
 
-    # Build CookieRTMPS image using optimized Dockerfile upgraded to Nginx 1.31.11 + BuildKit cache mounts
     local FAST_DOCKERFILE="/tmp/cookie-rtmps.Dockerfile.fast"
     local RELAY_BUILD_DF="$SCRIPT_DIR/Dockerfile"
     if generate_fast_relay_dockerfile "$FAST_DOCKERFILE"; then
