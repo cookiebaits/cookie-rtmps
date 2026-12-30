@@ -5,7 +5,6 @@ export SERVER_DOMAIN="${SERVER_DOMAIN:-localhost}"
 export APP_NAME="${APP_NAME:-live}"
 export YOUTUBE_DUAL_PUSH="${YOUTUBE_DUAL_PUSH:-true}"
 
-# Cap CHUNK_SIZE at 4096 for strict YouTube Live stability
 if [[ "${CHUNK_SIZE:-4096}" =~ ^[0-9]+$ ]] && [ "${CHUNK_SIZE:-4096}" -gt 4096 ]; then
     export CHUNK_SIZE="4096"
 else
@@ -19,7 +18,22 @@ ENV_OK=0
 MAX_WAIT_VALIDATOR_SECONDS=15
 VALIDATOR_CHECK_INTERVAL_SECONDS=0.2
 
-mkdir -p /var/run/nginx /var/lock/nginx /tmp/nginx-client-body /etc/stunnel/conf.d
+mkdir -p /var/run/nginx /var/lock/nginx /tmp/nginx-client-body /etc/stunnel/conf.d /var/run/stunnel4 /var/log/stunnel4
+chown -R stunnel4:stunnel4 /var/run/stunnel4 /var/log/stunnel4
+
+# Ensure SSL cert exists before nginx -t runs
+if [ -n "$SERVER_DOMAIN" ]; then
+    CERT_DIR="/etc/letsencrypt/live/${SERVER_DOMAIN}"
+    if [ ! -f "${CERT_DIR}/fullchain.pem" ]; then
+        echo "SSL certificate not found for ${SERVER_DOMAIN}. Generating dummy certificate..."
+        mkdir -p "${CERT_DIR}"
+        openssl req -x509 -nodes -days 1 -newkey rsa:2048 \
+            -keyout "${CERT_DIR}/privkey.pem" \
+            -out "${CERT_DIR}/fullchain.pem" \
+            -subj "/CN=${SERVER_DOMAIN}"
+        chmod 600 "${CERT_DIR}/privkey.pem" "${CERT_DIR}/fullchain.pem"
+    fi
+fi
 
 echo "Starting stream key validation server..."
 export PYTHONPATH="${PYTHONPATH:+${PYTHONPATH}:}/app"
@@ -34,7 +48,6 @@ gunicorn \
 VALIDATOR_PID=$!
 echo "Validator PID: $VALIDATOR_PID"
 
-# --- Robust Validator Check ---
 echo "Waiting for validator to be ready..."
 VALIDATOR_READY=0
 MAX_ATTEMPTS=$(awk -v max_wait="$MAX_WAIT_VALIDATOR_SECONDS" -v interval="$VALIDATOR_CHECK_INTERVAL_SECONDS" 'BEGIN {printf "%.0f", max_wait / interval}')
@@ -58,41 +71,24 @@ done
 
 if [ "$VALIDATOR_READY" -eq 0 ]; then
     ELAPSED_SECONDS_FINAL=$(awk -v current_attempt="$CURRENT_ATTEMPT" -v interval="$VALIDATOR_CHECK_INTERVAL_SECONDS" 'BEGIN {printf "%.1f", current_attempt * interval}')
-    echo "ERROR: Stream key validator failed to start or respond within ${ELAPSED_SECONDS_FINAL}s (max ${MAX_WAIT_VALIDATOR_SECONDS}s)."
-    echo "Check validator logs:"
+    echo "ERROR: Stream key validator failed to start or respond within ${ELAPSED_SECONDS_FINAL}s."
     cat "$VALIDATOR_LOG"
     exit 1
 fi
-# --- End Validator Check ---
 
-# --- URL Normalization & YouTube Backup Derivation ---
 normalize_push_target() {
-    local base_url="$1"
-    local stream_key="$2"
-    # Strip trailing slashes from URL and leading slashes from stream key, then join cleanly
-    base_url="${base_url%/}"
-    stream_key="${stream_key#/}"
+    local base_url="${1%/}"
+    local stream_key="${2#/}"
     echo "${base_url}/${stream_key}"
 }
 
 derive_youtube_backup_url() {
-    local primary_url="$1"
-    case "$primary_url" in
-        *a.rtmp.youtube.com*|*x.rtmp.youtube.com*)
-            echo "rtmp://b.rtmp.youtube.com/live2?backup=1/"
-            ;;
-        *b.rtmp.youtube.com*)
-            echo "rtmp://a.rtmp.youtube.com/live2/"
-            ;;
-        *127.0.0.1:19355*)
-            echo "rtmp://127.0.0.1:19357/live2?backup=1/"
-            ;;
-        *127.0.0.1:19357*)
-            echo "rtmp://127.0.0.1:19355/live2/"
-            ;;
-        *)
-            echo ""
-            ;;
+    case "$1" in
+        *a.rtmp.youtube.com*|*x.rtmp.youtube.com*) echo "rtmp://b.rtmp.youtube.com/live2?backup=1/" ;;
+        *b.rtmp.youtube.com*) echo "rtmp://a.rtmp.youtube.com/live2/" ;;
+        *127.0.0.1:19355*) echo "rtmp://127.0.0.1:19357/live2?backup=1/" ;;
+        *127.0.0.1:19357*) echo "rtmp://127.0.0.1:19355/live2/" ;;
+        *) echo "" ;;
     esac
 }
 
@@ -111,7 +107,6 @@ replace_template_marker() {
     fi
 }
 
-# --- Configure Nginx based on Environment Variables ---
 TMP_TEMPLATE=$(mktemp)
 cp "$NGINX_TEMPLATE" "$TMP_TEMPLATE"
 
@@ -139,7 +134,6 @@ add_push() {
             full_push="push ${normalized_target};"
             escaped_push=$(escape_sed_replacement "$full_push")
 
-            # Optional YouTube Dual-Ingest Redundancy (Primary + Backup simultaneously)
             if [ "$template_marker" = "youtube" ] && [ "$(echo "$YOUTUBE_DUAL_PUSH" | tr '[:upper:]' '[:lower:]')" = "true" ]; then
                 local backup_base
                 backup_base=$(derive_youtube_backup_url "$push_url")
@@ -168,7 +162,6 @@ add_push() {
     fi
 }
 
-# Horizontal Pushes
 add_push "Youtube"     "YOUTUBE_KEY"    "YOUTUBE_URL"    "youtube"
 add_push "Facebook"    "FACEBOOK_KEY"   "FACEBOOK_URL"   "facebook"
 add_push "Instagram"   "INSTAGRAM_KEY"  "INSTAGRAM_URL"  "instagram"
@@ -181,7 +174,6 @@ add_push "RTMP1"       "RTMP1_KEY"      "RTMP1_URL"      "rtmp1"
 add_push "RTMP2"       "RTMP2_KEY"      "RTMP2_URL"      "rtmp2"
 add_push "RTMP3"       "RTMP3_KEY"      "RTMP3_URL"      "rtmp3"
 
-# Vertical Pushes
 add_push "V-Youtube"     "V_YOUTUBE_KEY"   "V_YOUTUBE_URL"   "v_youtube"
 add_push "V-Facebook"    "V_FACEBOOK_KEY"  "V_FACEBOOK_URL"  "v_facebook"
 add_push "V-Instagram"   "V_INSTAGRAM_KEY" "V_INSTAGRAM_URL" "v_instagram"
@@ -196,12 +188,11 @@ EXPORT_VARS=$(compgen -e | sed 's/^/${/; s/$/}/' | tr '\n' ' ')
 if [ "$ENV_OK" -eq 1 ]; then
     echo "Generating final Nginx configuration..."
 else
-    echo "Warning: No destination stream keys provided. Nginx will start, but no streams will be pushed, and no incoming streams will be accepted."
+    echo "Warning: No destination stream keys provided."
 fi
 envsubst "$EXPORT_VARS" < "$TMP_TEMPLATE" > "$NGINX_CONF"
 rm -f "$TMP_TEMPLATE"
 
-# --- Harden Nginx Config for Nginx 1.31.11 + YouTube Stability + Multi-IP Whitelists ---
 python3 - "$NGINX_CONF" "$APP_NAME" << 'PY_NGINX_HARDEN'
 import pathlib
 import re
@@ -226,7 +217,6 @@ for line in orig.splitlines():
     s = line.strip()
     indent = line[:len(line) - len(line.lstrip())]
 
-    # Expand multi-IP/comma-separated allow publish directives and remove empty ones
     if re.match(r"^allow\s+publish\s*;$", s):
         continue
     m_allow = re.match(r"^allow\s+publish\s+([^;]+);$", s)
@@ -237,7 +227,6 @@ for line in orig.splitlines():
                 new_lines.append(f"{indent}allow publish {ip};")
             continue
 
-    # Enforce YouTube-safe RTMP server thresholds
     m_cs = re.match(r"^chunk_size\s+(\d+)\s*;$", s)
     if m_cs and int(m_cs.group(1)) > 4096:
         new_lines.append(f"{indent}chunk_size 4096;")
@@ -273,7 +262,6 @@ for line in orig.splitlines():
 
 text = "\n".join(new_lines) + "\n"
 
-# Ensure rtmp { server { ... } } contains anti-drop directives
 m_srv = re.search(r"(rtmp\s*\{[^{}]*server\s*\{)", text, re.S)
 if m_srv:
     srv_start = m_srv.end()
@@ -292,7 +280,6 @@ if m_srv:
     if srv_add:
         text = text[:srv_start] + "\n" + "\n".join(srv_add) + text[srv_start:]
 
-# Ensure primary & vertical applications enforce interleave, meta copy, and 1s push_reconnect
 for target_app in (app_name, "vertical"):
     pat = re.compile(rf"(application\s+{re.escape(target_app)}\s*\{{)([^}}]*)\}}", re.S)
     m = pat.search(text)
@@ -324,7 +311,6 @@ if [ -n "${DEBUG}" ]; then
     echo "-------------------------------------------------"
 fi
 
-# --- Harden Stunnel (Ensure YouTube RTMPS 19355/19357 + Live DNS + TCP Keepalives) ---
 python3 - << 'PY_STUNNEL_SETUP'
 import pathlib
 import re
@@ -343,7 +329,6 @@ if conf_d.is_dir():
 
 combined_text = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in all_files)
 
-# Ensure live DNS re-resolution (delay = yes) & TCP keepalives in existing client sections
 for fpath in all_files:
     orig = fpath.read_text(encoding="utf-8", errors="ignore")
     parts = re.split(r"(?m)^(?=\[[^\]]+\])", orig)
@@ -370,7 +355,6 @@ for fpath in all_files:
     if modified:
         fpath.write_text("".join(updated_parts), encoding="utf-8")
 
-# Add YouTube Primary (19355) and Backup (19357) RTMPS tunnels if not already present
 yt_blocks = []
 if not re.search(r"accept\s*=\s*(?:127\.0\.0\.1:)?19355\b", combined_text):
     yt_blocks.append(
@@ -422,21 +406,6 @@ PY_STUNNEL_SETUP
 echo "Starting Stunnel..."
 stunnel4 /etc/stunnel/stunnel.conf
 
-# --- SSL Initialization (Dummy Certificates) ---
-if [ -n "$SERVER_DOMAIN" ]; then
-    CERT_DIR="/etc/letsencrypt/live/${SERVER_DOMAIN}"
-    if [ ! -f "${CERT_DIR}/fullchain.pem" ]; then
-        echo "SSL certificate not found for ${SERVER_DOMAIN}. Generating dummy certificate..."
-        mkdir -p "${CERT_DIR}"
-        openssl req -x509 -nodes -days 1 -newkey rsa:2048 \
-            -keyout "${CERT_DIR}/privkey.pem" \
-            -out "${CERT_DIR}/fullchain.pem" \
-            -subj "/CN=${SERVER_DOMAIN}"
-        chmod 600 "${CERT_DIR}/privkey.pem" "${CERT_DIR}/fullchain.pem"
-    fi
-fi
-
-# --- Certbot Renewal Loop ---
 if [ -n "$SERVER_DOMAIN" ] && [ "$SERVER_DOMAIN" != "localhost" ]; then
     mkdir -p /var/www/certbot
     echo "Starting Certbot renewal background loop..."
@@ -470,7 +439,6 @@ if [ -n "$SERVER_DOMAIN" ] && [ "$SERVER_DOMAIN" != "localhost" ]; then
     ) &
 fi
 
-# --- Start NOALBS ---
 if [ "$(echo "${NOALBS_ENABLED:-true}" | tr '[:upper:]' '[:lower:]')" = "true" ]; then
     echo "Starting NOALBS background process..."
     python3 /app/noalbs/noalbs.py 2>&1 | tee -a /tmp/noalbs.log &
