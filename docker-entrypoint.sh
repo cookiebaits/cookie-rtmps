@@ -95,9 +95,9 @@ replace_template_marker() {
     local marker="$2"
     local replacement="$3"
     if grep -qE "^[[:space:]]*#${marker}[[:space:]]*$" "$template_file"; then
-        sed -i -E "s|^([[:space:]]*)#${marker}[[:space:]]*$|\1${replacement}\vert{}g" "$template_file"
+        sed -i -E "s|^([[:space:]]*)#${marker}[[:space:]]*$|\1${replacement}|g" "$template_file"
     else
-        sed -i -E "s|#${marker}([^A-Za-z0-9_]\vert{}$)|${replacement}\1\vert{}g" "$template_file"
+        sed -i -E "s|#${marker}([^A-Za-z0-9_]|$)|${replacement}\1|g" "$template_file"
     fi
 }
 
@@ -138,9 +138,9 @@ add_push() {
                     escaped_backup=$(escape_sed_replacement "$backup_push")
                     echo "${platform_name} activated (Dual-Ingest Primary + Backup)."
                     if grep -qE "^[[:space:]]*#${template_marker}[[:space:]]*$" "$TMP_TEMPLATE"; then
-                        sed -i -E "s|^([[:space:]]*)#${template_marker}[[:space:]]*$\vert{}\1${escaped_push}\n\1${escaped_backup}\vert{}g" "$TMP_TEMPLATE"
+                        sed -i -E "s|^([[:space:]]*)#${template_marker}[[:space:]]*$|\1${escaped_push}\n\1${escaped_backup}|g" "$TMP_TEMPLATE"
                     else
-                        sed -i -E "s|#${template_marker}([^A-Za-z0-9_]|$)\vert{}${escaped_push}\n${escaped_backup}\1\vert{}g" "$TMP_TEMPLATE"
+                        sed -i -E "s|#${template_marker}([^A-Za-z0-9_]|$)|${escaped_push}\n${escaped_backup}\1|g" "$TMP_TEMPLATE"
                     fi
                     ENV_OK=1
                     return 0
