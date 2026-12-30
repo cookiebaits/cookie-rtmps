@@ -39,9 +39,9 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         stunnel4 \
         zlib1g-dev
 
-# Layer 2: Python dependencies (separate cached layer with prebuilt Python 3.13 wheels)
+# Layer 2: Python dependencies (--ignore-installed avoids Debian dist-packages RECORD errors)
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip3 install --break-system-packages --prefer-binary --timeout 30 --retries 3 --progress-bar off \
+    pip3 install --break-system-packages --ignore-installed --prefer-binary --timeout 30 --retries 3 --progress-bar off \
         flask \
         gunicorn \
         requests \
@@ -102,7 +102,8 @@ COPY test_noalbs.py /app/test_noalbs.py
 COPY noalbs /app/noalbs
 
 # Config Stunnel
-RUN mkdir -p /etc/stunnel/conf.d
+RUN mkdir -p /etc/stunnel/conf.d /var/run/stunnel4 /var/log/stunnel4 \
+    && chown -R stunnel4:stunnel4 /var/run/stunnel4 /var/log/stunnel4
 COPY stunnel/stunnel.conf /etc/stunnel/stunnel.conf
 COPY stunnel/stunnel4 /etc/default/stunnel4
 
