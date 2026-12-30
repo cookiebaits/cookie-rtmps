@@ -13,42 +13,32 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 ARG NGINX_SHA256=70a9423c0adb82c6092ce2aed7b724c0fb5a50ca15749b1be36f5d76eb19915e
 
+# Global IPv4 preference & fast dpkg/apt settings
 RUN rm -f /etc/apt/apt.conf.d/docker-clean \
     && echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \
     && printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\nAcquire::ForceIPv4 "true";\nAcquire::Languages "none";\nAcquire::http::Timeout "15";\nAcquire::Retries "2";\nDpkg::Use-Pty "0";\n' > /etc/apt/apt.conf.d/99fast \
     && echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf
 
+# Layer 1: Python runtime (installed before certbot to avoid Debian dist-packages conflicts)
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends python3 python3-pip
+
+# Layer 2: Python packages (prebuilt wheels, BuildKit cached)
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip3 install --break-system-packages --ignore-installed --prefer-binary --timeout 30 --retries 3 --progress-bar off \
+        flask gunicorn requests obsws-python flask-session twitchio \
+        google-api-python-client eventlet flask-socketio edge-tts
+
+# Layer 3: Remaining runtime packages (buildpack-deps:trixie already includes gcc/make/curl/libssl-dev/zlib1g-dev)
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update -qq \
     && apt-get install -y -qq --no-install-recommends \
-        ca-certificates \
-        certbot \
-        curl \
-        ffmpeg \
-        gettext-base \
-        libpcre2-dev \
-        libssl-dev \
-        openssl \
-        procps \
-        python3 \
-        python3-pip \
-        stunnel4 \
-        zlib1g-dev
+        certbot ffmpeg gettext-base libpcre2-dev procps stunnel4
 
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip3 install --break-system-packages --ignore-installed --prefer-binary --timeout 30 --retries 3 --progress-bar off \
-        flask \
-        gunicorn \
-        requests \
-        obsws-python \
-        flask-session \
-        twitchio \
-        google-api-python-client \
-        eventlet \
-        flask-socketio \
-        edge-tts
-
+# Layer 4: Compile Nginx 1.31.11 + cookie-nginx-rtmp with RAM-safe job limit (1-2 jobs max)
 COPY cookie-nginx-rtmp /tmp/build/cookie-nginx-rtmp
 
 RUN --mount=type=cache,target=/tmp/dl-cache \
@@ -75,7 +65,8 @@ RUN --mount=type=cache,target=/tmp/dl-cache \
         --with-threads \
         --with-cc-opt="-O2 -Wno-error -Wno-implicit-fallthrough -Wno-cast-function-type -Wno-incompatible-pointer-types -Wno-int-conversion -Wno-calloc-transposed-args" \
         --add-module=/tmp/build/cookie-nginx-rtmp \
-    && make -s -j "$(getconf _NPROCESSORS_ONLN)" \
+    && JOBS=$(awk '/MemAvailable/ {m=int($2/1048576); if(m<1) m=1; if(m>2) m=2; print m}' /proc/meminfo 2>/dev/null || echo 1) \
+    && make -s -j "${JOBS:-1}" \
     && make -s install \
     && cp /tmp/build/cookie-nginx-rtmp/stat.xsl /usr/local/nginx/html/stat.xsl \
     && cp "/tmp/build/nginx/nginx-${NGINX_VERSION}/conf/mime.types" /etc/nginx/mime.types \
@@ -84,15 +75,16 @@ RUN --mount=type=cache,target=/tmp/dl-cache \
 RUN ln -sf /dev/stdout /var/log/nginx/access.log \
     && ln -sf /dev/stderr /var/log/nginx/error.log
 
+# App assets & templates (copied after Nginx build so edits rebuild in <2s)
 COPY chat.html /usr/local/nginx/html/chat.html
 COPY nginx/nginx.conf.template /etc/nginx/nginx.conf.template
-
 COPY stream_validator.py /app/stream_validator.py
 COPY update_titles.py /app/update_titles.py
 COPY tiktok_pusher.py /app/tiktok_pusher.py
 COPY test_noalbs.py /app/test_noalbs.py
 COPY noalbs /app/noalbs
 
+# Stunnel config
 RUN mkdir -p /etc/stunnel/conf.d /var/run/stunnel4 /var/log/stunnel4 \
     && chown -R stunnel4:stunnel4 /var/run/stunnel4 /var/log/stunnel4
 COPY stunnel/stunnel.conf /etc/stunnel/stunnel.conf
@@ -104,7 +96,7 @@ COPY stunnel/kick.conf /etc/stunnel/conf.d/kick.conf
 COPY stunnel/x.conf /etc/stunnel/conf.d/x.conf
 
 ENV YOUTUBE_URL=rtmp://a.rtmp.youtube.com/live2/ \
-    YOUTUBE_DUAL_PUSH=true \
+    YOUTUBE_DUAL_PUSH=false \
     FACEBOOK_URL=rtmp://127.0.0.1:19350/rtmp/ \
     INSTAGRAM_URL=rtmp://127.0.0.1:19351/rtmp/ \
     TIKTOK_URL=rtmp://127.0.0.1:19358/s_v/ \
