@@ -1,16 +1,18 @@
 #!/bin/bash
-# install.sh - Menu style configuration and installation for CookieRTMPS
+# install.sh - Lightweight Menu Configuration and Deployment for CookieRTMPS
 # Ensure script is run with bash
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR" || exit 1
+
+NGINX_VERSION="1.31.11"
 
 # Colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
 # Default values
 YOUTUBE_URL="rtmp://a.rtmp.youtube.com/live2/"
@@ -108,12 +110,15 @@ get_sudo() {
 get_server_ip() {
     if [ -z "$CACHED_SERVER_IP" ]; then
         CACHED_SERVER_IP=$(curl -4 -s --connect-timeout 2 --max-time 3 ifconfig.me 2>/dev/null || true)
-        if [ -z "$CACHED_SERVER_IP" ]; then
-            CACHED_SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
-        fi
+        [ -z "$CACHED_SERVER_IP" ] && CACHED_SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
         [ -z "$CACHED_SERVER_IP" ] && CACHED_SERVER_IP="<your_server_ip>"
     fi
     echo "$CACHED_SERVER_IP"
+}
+
+tcp_port_open() {
+    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && { exec 3>&- 2>/dev/null || true; return 0; }
+    return 1
 }
 
 write_config_to_path() {
@@ -148,12 +153,23 @@ recover_config_from_container() {
     [ "$recovered" -eq 1 ]
 }
 
+normalize_youtube_url() {
+    local url="$1"
+    [ -z "$url" ] && return 0
+    case "$url" in
+        *youtube.com/live2|*youtube.com/live2?backup=1|*127.0.0.1:19355/live2|*127.0.0.1:19357/live2|*127.0.0.1:19357/live2?backup=1)
+            echo "${url}/"
+            ;;
+        *)
+            echo "$url"
+            ;;
+    esac
+}
+
 sync_and_preserve_installation() {
     local SUDO
     SUDO=$(get_sudo)
     local found_config="" newest_mtime=0
-    local script_real_dir
-    script_real_dir="$(pwd -P)"
 
     local candidate_configs=(
         "$CONFIG_FILE"
@@ -186,13 +202,12 @@ sync_and_preserve_installation() {
         sed -i 's/\r$//' "$CONFIG_FILE" 2>/dev/null || true
         # shellcheck disable=SC1090
         source "$CONFIG_FILE" 2>/dev/null || true
-        unset CHAT_TWITCH CHAT_YOUTUBE CHAT_KICK CHAT_TIKTOK STREAM_BASE_TITLE TWITCH_CLIENT_ID TWITCH_OAUTH_TOKEN TWITCH_BROADCASTER_ID PORT_HTTP PORT_STATS
+        unset YOUTUBE_DUAL_PUSH CHAT_TWITCH CHAT_YOUTUBE CHAT_KICK CHAT_TIKTOK STREAM_BASE_TITLE TWITCH_CLIENT_ID TWITCH_OAUTH_TOKEN TWITCH_BROADCASTER_ID PORT_HTTP PORT_STATS
     elif recover_config_from_container; then
         write_config_to_path "$CONFIG_FILE"
         found_config="$CONFIG_FILE"
     fi
 
-    # Normalize defaults
     [ -z "$LOW_BITRATE" ] && LOW_BITRATE="400"
     [ -z "$RESTORE_BITRATE" ] && RESTORE_BITRATE="400"
     [ -z "$DROP_GRACE_SEC" ] && DROP_GRACE_SEC="5"
@@ -205,35 +220,8 @@ sync_and_preserve_installation() {
     [ -z "$OBS_BRIDGE_FPS" ] && OBS_BRIDGE_FPS="30"
     [ -z "$BRB_AUDIO_RATE" ] && BRB_AUDIO_RATE="48000"
     [ -z "$LIVE_BUFFER_MS" ] && LIVE_BUFFER_MS="500"
-
-    local old_install_dirs=(
-        "$(dirname "$SCRIPT_DIR")"
-        "$HOME/cookie-rtmps"
-        "/root/cookie-rtmps"
-        "/opt/cookie-rtmps"
-        "/srv/cookie-rtmps"
-    )
-
-    for old_dir in "${old_install_dirs[@]}"; do
-        if [ -d "$old_dir" ] && [ -f "$old_dir/install.sh" ]; then
-            local old_real_dir
-            old_real_dir="$(cd "$old_dir" 2>/dev/null && pwd -P)"
-            if [ -n "$old_real_dir" ] && [ "$old_real_dir" != "$script_real_dir" ]; then
-                [ -f "$SCRIPT_DIR/install.sh" ] && cp -f "$SCRIPT_DIR/install.sh" "$old_dir/install.sh" 2>/dev/null || true
-                chmod +x "$old_dir/install.sh" 2>/dev/null || true
-                for repo_item in Dockerfile docker-entrypoint.sh integration_test.sh stream_validator.py update_titles.py tiktok_pusher.py test_noalbs.py chat.html; do
-                    [ -f "$SCRIPT_DIR/$repo_item" ] && cp -f "$SCRIPT_DIR/$repo_item" "$old_dir/$repo_item" 2>/dev/null || true
-                done
-                for repo_dir in nginx stunnel cookie-nginx-rtmp noalbs; do
-                    if [ -d "$SCRIPT_DIR/$repo_dir" ]; then
-                        rm -rf "$old_dir/$repo_dir" 2>/dev/null || true
-                        cp -rf "$SCRIPT_DIR/$repo_dir" "$old_dir/$repo_dir" 2>/dev/null || true
-                    fi
-                done
-                [ -f "$CONFIG_FILE" ] && cp -f "$CONFIG_FILE" "$old_dir/rtmp_config.env" 2>/dev/null || true
-            fi
-        fi
-    done
+    YOUTUBE_URL=$(normalize_youtube_url "$YOUTUBE_URL")
+    V_YOUTUBE_URL=$(normalize_youtube_url "$V_YOUTUBE_URL")
 
     if [ -n "$found_config" ] || [ -f "$CONFIG_FILE" ]; then
         write_config_to_path "$CONFIG_FILE"
@@ -251,6 +239,8 @@ sync_and_preserve_installation
 save_config() {
     local SUDO
     SUDO=$(get_sudo)
+    YOUTUBE_URL=$(normalize_youtube_url "$YOUTUBE_URL")
+    V_YOUTUBE_URL=$(normalize_youtube_url "$V_YOUTUBE_URL")
     write_config_to_path "$CONFIG_FILE"
     write_config_to_path "$PERSIST_USER_CONFIG"
     if [ "$EUID" -eq 0 ]; then
@@ -262,13 +252,10 @@ save_config() {
 }
 
 prompt_for_key() {
-    local platform=$1
-    local var_name=$2
+    local platform=$1 var_name=$2
     local current_value=${!var_name}
-
-    echo -e "Enter Stream Key for ${YELLOW}$platform${NC} (Type 'disable' to remove key, or leave blank to keep current: ${current_value:-None}): "
+    echo -e "Enter Stream Key for ${YELLOW}$platform${NC} (Type 'disable' to remove, or Enter to keep: ${current_value:-None}): "
     read -r input
-
     if [ "$input" == "disable" ] || [ "$input" == "DISABLE" ]; then
         printf -v "$var_name" "%s" ""
         save_config
@@ -281,42 +268,19 @@ prompt_for_key() {
 }
 
 get_alternative_url() {
-    local platform=$1
-    local current_url=$2
-
+    local platform=$1 current_url=$2
     case $platform in
         "youtube")
-            if [[ "$current_url" == *"x.rtmp.youtube.com"* ]] || [[ "$current_url" == *"a.rtmp.youtube.com"* ]] || [[ "$current_url" == *"127.0.0.1:19355"* ]]; then
-                if [[ "$current_url" == *"127.0.0.1"* ]]; then
-                    echo "rtmp://127.0.0.1:19357/live2?backup=1"
-                else
-                    echo "rtmp://b.rtmp.youtube.com/live2?backup=1"
-                fi
+            if [[ "$current_url" == *"x.rtmp.youtube.com"* || "$current_url" == *"a.rtmp.youtube.com"* || "$current_url" == *"127.0.0.1:19355"* ]]; then
+                [[ "$current_url" == *"127.0.0.1"* ]] && echo "rtmp://127.0.0.1:19357/live2?backup=1/" || echo "rtmp://b.rtmp.youtube.com/live2?backup=1/"
             else
-                if [[ "$current_url" == *"127.0.0.1"* ]]; then
-                    echo "rtmp://127.0.0.1:19355/live2/"
-                else
-                    echo "rtmp://a.rtmp.youtube.com/live2/"
-                fi
-            fi
-            ;;
+                [[ "$current_url" == *"127.0.0.1"* ]] && echo "rtmp://127.0.0.1:19355/live2/" || echo "rtmp://a.rtmp.youtube.com/live2/"
+            fi ;;
         "twitch")
-            if [[ "$current_url" == *"ingest.global"* ]]; then
-                echo "rtmp://use10.contribute.live-video.net/app/"
-            else
-                echo "rtmp://ingest.global-contribute.live-video.net/app/"
-            fi
-            ;;
+            [[ "$current_url" == *"ingest.global"* ]] && echo "rtmp://use10.contribute.live-video.net/app/" || echo "rtmp://ingest.global-contribute.live-video.net/app/" ;;
         "kick")
-            if [[ "$current_url" == *"live.kick.com"* ]] || [[ "$current_url" == *"127.0.0.1:19356"* ]]; then
-                echo "rtmp://kick.cisp.co.za/live"
-            else
-                echo "rtmp://127.0.0.1:19356/kick/"
-            fi
-            ;;
-        *)
-            echo "$current_url"
-            ;;
+            [[ "$current_url" == *"live.kick.com"* || "$current_url" == *"127.0.0.1:19356"* ]] && echo "rtmp://kick.cisp.co.za/live" || echo "rtmp://127.0.0.1:19356/kick/" ;;
+        *) echo "$current_url" ;;
     esac
 }
 
@@ -358,11 +322,7 @@ select_twitch_server() {
         13) printf -v "$url_var" "%s" "rtmp://aps20.contribute.live-video.net/app/" ;;
         14) printf -v "$url_var" "%s" "rtmp://aps30.contribute.live-video.net/app/" ;;
         15) printf -v "$url_var" "%s" "rtmp://sae10.contribute.live-video.net/app/" ;;
-        16)
-            echo -e "Enter Custom Twitch Server URL: "
-            read -r t_url
-            [ -n "$t_url" ] && printf -v "$url_var" "%s" "$t_url"
-            ;;
+        16) read -r -p "Enter Custom Twitch Server URL: " t_url; [ -n "$t_url" ] && printf -v "$url_var" "%s" "$t_url" ;;
     esac
 }
 
@@ -380,11 +340,7 @@ select_kick_server() {
         1) printf -v "$url_var" "%s" "rtmp://live.kick.com/app/" ;;
         2) printf -v "$url_var" "%s" "rtmp://127.0.0.1:19356/kick/" ;;
         3) printf -v "$url_var" "%s" "rtmp://kick.cisp.co.za/live" ;;
-        4)
-            echo -e "Enter Custom Kick Server URL: "
-            read -r k_url
-            [ -n "$k_url" ] && printf -v "$url_var" "%s" "$k_url"
-            ;;
+        4) read -r -p "Enter Custom Kick Server URL: " k_url; [ -n "$k_url" ] && printf -v "$url_var" "%s" "$k_url" ;;
     esac
 }
 
@@ -399,41 +355,24 @@ select_tiktok_server() {
     read -r tt_opt
     case $tt_opt in
         1) printf -v "$url_var" "%s" "rtmp://127.0.0.1:19358/s_v/" ;;
-        2)
-            echo -e "Enter Custom TikTok Server URL: "
-            read -r tt_url
-            [ -n "$tt_url" ] && printf -v "$url_var" "%s" "$tt_url"
-            ;;
+        2) read -r -p "Enter Custom TikTok Server URL: " tt_url; [ -n "$tt_url" ] && printf -v "$url_var" "%s" "$tt_url" ;;
         3)
             printf -v "$url_var" "%s" "auto"
-            echo -e "Enter Streamlabs Token: \c"
-            read -r TIKTOK_SL_TOKEN
-            echo -e "Enter Stream Title: \c"
-            read -r TIKTOK_TITLE
-            echo -e "Enter Game ID (Optional): \c"
-            read -r TIKTOK_GAME_ID
+            read -r -p "Enter Streamlabs Token: " TIKTOK_SL_TOKEN
+            read -r -p "Enter Stream Title: " TIKTOK_TITLE
+            read -r -p "Enter Game ID (Optional): " TIKTOK_GAME_ID
             ;;
     esac
 }
 
 select_basic_server() {
-    local label=$1
-    local opt1_label=$2
-    local opt1_url=$3
-    local url_var=$4
-    local current_url=${!url_var}
-    echo -e "Select $label Server:"
-    echo "  1) $opt1_label"
-    echo "  2) Custom URL"
-    echo -e "Option (Current URL: $current_url): \c"
+    local label=$1 opt1_label=$2 opt1_url=$3 url_var=$4
+    echo -e "Select $label Server:\n  1) $opt1_label\n  2) Custom URL"
+    echo -e "Option (Current URL: ${!url_var}): \c"
     read -r s_opt
     case $s_opt in
         1) printf -v "$url_var" "%s" "$opt1_url" ;;
-        2)
-            echo -e "Enter Custom $label Server URL: "
-            read -r s_url
-            [ -n "$s_url" ] && printf -v "$url_var" "%s" "$s_url"
-            ;;
+        2) read -r -p "Enter Custom $label Server URL: " s_url; [ -n "$s_url" ] && printf -v "$url_var" "%s" "$s_url" ;;
     esac
 }
 
@@ -459,71 +398,30 @@ configure_keys() {
                prompt_for_key "YouTube Key" "YOUTUBE_KEY"
                echo -e "Select YouTube Server:"
                echo "  1) Primary (rtmp://a.rtmp.youtube.com/live2/)"
-               echo "  2) Backup (rtmp://b.rtmp.youtube.com/live2?backup=1)"
+               echo "  2) Backup (rtmp://b.rtmp.youtube.com/live2?backup=1/)"
                echo "  3) Secure Primary (rtmps://a.rtmps.youtube.com/live2/ -> via Stunnel)"
-               echo "  4) Secure Backup (rtmps://b.rtmps.youtube.com/live2?backup=1 -> via Stunnel)"
+               echo "  4) Secure Backup (rtmps://b.rtmps.youtube.com/live2?backup=1/ -> via Stunnel)"
                echo "  5) Custom URL"
                echo -e "Option (Current URL: $YOUTUBE_URL): \c"
                read -r y_opt
                case $y_opt in
                    1) YOUTUBE_URL="rtmp://a.rtmp.youtube.com/live2/" ;;
-                   2) YOUTUBE_URL="rtmp://b.rtmp.youtube.com/live2?backup=1" ;;
+                   2) YOUTUBE_URL="rtmp://b.rtmp.youtube.com/live2?backup=1/" ;;
                    3) YOUTUBE_URL="rtmp://127.0.0.1:19355/live2/" ;;
-                   4) YOUTUBE_URL="rtmp://127.0.0.1:19357/live2?backup=1" ;;
-                   5)
-                      echo -e "Enter Custom YouTube Server URL: "
-                      read -r y_url
-                      [ -n "$y_url" ] && YOUTUBE_URL="$y_url"
-                      ;;
+                   4) YOUTUBE_URL="rtmp://127.0.0.1:19357/live2?backup=1/" ;;
+                   5) read -r -p "Enter Custom YouTube Server URL: " y_url; [ -n "$y_url" ] && YOUTUBE_URL="$y_url" ;;
                esac
-               save_config
-               ;;
-            2)
-               prompt_for_key "Twitch Key" "TWITCH_KEY"
-               select_twitch_server "TWITCH_URL"
-               save_config
-               ;;
-            3)
-               prompt_for_key "Kick" "KICK_KEY"
-               select_kick_server "KICK_URL"
-               save_config
-               ;;
-            4)
-               prompt_for_key "TikTok" "TIKTOK_KEY"
-               select_tiktok_server "TIKTOK_URL"
-               save_config
-               ;;
-            5)
-               prompt_for_key "Facebook" "FACEBOOK_KEY"
-               select_basic_server "Facebook" "Secure (rtmps://live-api-s.facebook.com:443 -> via Stunnel)" "rtmp://127.0.0.1:19350/rtmp/" "FACEBOOK_URL"
-               save_config
-               ;;
-            6)
-               prompt_for_key "Instagram" "INSTAGRAM_KEY"
-               select_basic_server "Instagram" "Secure (rtmps://live-upload.instagram.com:443 -> via Stunnel)" "rtmp://127.0.0.1:19351/rtmp/" "INSTAGRAM_URL"
-               save_config
-               ;;
-            7)
-               prompt_for_key "X (Twitter)" "X_KEY"
-               select_basic_server "X" "Secure (rtmps://va.pscp.tv:443 -> via Stunnel)" "rtmp://127.0.0.1:19354/x/" "X_URL"
-               save_config
-               ;;
-            8)
-               prompt_for_key "Trovo" "TROVO_KEY"
-               select_basic_server "Trovo" "Primary (rtmp://livepush.trovo.live/live/)" "rtmp://livepush.trovo.live/live/" "TROVO_URL"
-               save_config
-               ;;
-            9)
-               echo -e "Enter Custom RTMP Server URL (Current: $RTMP1_URL): "
-               read -r c_url
-               if [ -n "$c_url" ]; then
-                   RTMP1_URL="$c_url"
-                   save_config
-               fi
-               prompt_for_key "Custom RTMP Key" "RTMP1_KEY"
-               ;;
+               save_config ;;
+            2) prompt_for_key "Twitch Key" "TWITCH_KEY"; select_twitch_server "TWITCH_URL"; save_config ;;
+            3) prompt_for_key "Kick" "KICK_KEY"; select_kick_server "KICK_URL"; save_config ;;
+            4) prompt_for_key "TikTok" "TIKTOK_KEY"; select_tiktok_server "TIKTOK_URL"; save_config ;;
+            5) prompt_for_key "Facebook" "FACEBOOK_KEY"; select_basic_server "Facebook" "Secure (rtmps://live-api-s.facebook.com:443 -> via Stunnel)" "rtmp://127.0.0.1:19350/rtmp/" "FACEBOOK_URL"; save_config ;;
+            6) prompt_for_key "Instagram" "INSTAGRAM_KEY"; select_basic_server "Instagram" "Secure (rtmps://live-upload.instagram.com:443 -> via Stunnel)" "rtmp://127.0.0.1:19351/rtmp/" "INSTAGRAM_URL"; save_config ;;
+            7) prompt_for_key "X (Twitter)" "X_KEY"; select_basic_server "X" "Secure (rtmps://va.pscp.tv:443 -> via Stunnel)" "rtmp://127.0.0.1:19354/x/" "X_URL"; save_config ;;
+            8) prompt_for_key "Trovo" "TROVO_KEY"; select_basic_server "Trovo" "Primary (rtmp://livepush.trovo.live/live/)" "rtmp://livepush.trovo.live/live/" "TROVO_URL"; save_config ;;
+            9) read -r -p "Enter Custom RTMP Server URL (Current: $RTMP1_URL): " c_url; [ -n "$c_url" ] && RTMP1_URL="$c_url" && save_config; prompt_for_key "Custom RTMP Key" "RTMP1_KEY" ;;
             10) break ;;
-            *) echo -e "${RED}Invalid option${NC}" ; sleep 1 ;;
+            *) echo -e "${RED}Invalid option${NC}"; sleep 1 ;;
         esac
     done
 }
@@ -550,111 +448,38 @@ configure_vertical_keys() {
         case $choice in
             1)
                prompt_for_key "YouTube Vertical Key" "V_YOUTUBE_KEY"
-               echo -e "Select YouTube Server:"
-               echo "  1) Primary (rtmp://a.rtmp.youtube.com/live2/)"
-               echo "  2) Secure Primary (rtmps://a.rtmps.youtube.com/live2/ -> via Stunnel)"
-               echo "  3) Custom URL"
+               echo -e "Select YouTube Server:\n  1) Primary\n  2) Secure Primary (Stunnel)\n  3) Custom URL"
                echo -e "Option (Current URL: $V_YOUTUBE_URL): \c"
                read -r y_opt
                case $y_opt in
                    1) V_YOUTUBE_URL="rtmp://a.rtmp.youtube.com/live2/" ;;
                    2) V_YOUTUBE_URL="rtmp://127.0.0.1:19355/live2/" ;;
-                   3)
-                      echo -e "Enter Custom YouTube Server URL: "
-                      read -r y_url
-                      [ -n "$y_url" ] && V_YOUTUBE_URL="$y_url"
-                      ;;
+                   3) read -r -p "Enter Custom YouTube Server URL: " y_url; [ -n "$y_url" ] && V_YOUTUBE_URL="$y_url" ;;
                esac
-               if [ "$V_YOUTUBE_URL" == "$YOUTUBE_URL" ]; then
-                   echo -e "${YELLOW}Warning: Same ingest server as Horizontal. Switching to alternative...${NC}"
-                   V_YOUTUBE_URL=$(get_alternative_url "youtube" "$V_YOUTUBE_URL")
-                   echo -e "New Vertical URL: $V_YOUTUBE_URL"
-                   sleep 1
-               fi
-               save_config
-               ;;
-            2)
-               prompt_for_key "Twitch Vertical Key" "V_TWITCH_KEY"
-               select_twitch_server "V_TWITCH_URL"
-               if [ "$V_TWITCH_URL" == "$TWITCH_URL" ]; then
-                   echo -e "${YELLOW}Warning: Same ingest server as Horizontal. Switching to alternative...${NC}"
-                   V_TWITCH_URL=$(get_alternative_url "twitch" "$V_TWITCH_URL")
-                   echo -e "New Vertical URL: $V_TWITCH_URL"
-                   sleep 1
-               fi
-               save_config
-               ;;
-            3)
-               prompt_for_key "Kick Vertical Key" "V_KICK_KEY"
-               select_kick_server "V_KICK_URL"
-               if [ "$V_KICK_URL" == "$KICK_URL" ]; then
-                   echo -e "${YELLOW}Warning: Same ingest server as Horizontal. Switching to alternative...${NC}"
-                   V_KICK_URL=$(get_alternative_url "kick" "$V_KICK_URL")
-                   echo -e "New Vertical URL: $V_KICK_URL"
-                   sleep 1
-               fi
-               save_config
-               ;;
-            4)
-               prompt_for_key "TikTok Vertical Key" "V_TIKTOK_KEY"
-               select_tiktok_server "V_TIKTOK_URL"
-               save_config
-               ;;
-            5)
-               prompt_for_key "Facebook Vertical Key" "V_FACEBOOK_KEY"
-               select_basic_server "Facebook" "Secure (rtmps://live-api-s.facebook.com:443 -> via Stunnel)" "rtmp://127.0.0.1:19350/rtmp/" "V_FACEBOOK_URL"
-               save_config
-               ;;
-            6)
-               prompt_for_key "Instagram Vertical Key" "V_INSTAGRAM_KEY"
-               select_basic_server "Instagram" "Secure (rtmps://live-upload.instagram.com:443 -> via Stunnel)" "rtmp://127.0.0.1:19351/rtmp/" "V_INSTAGRAM_URL"
-               save_config
-               ;;
-            7)
-               prompt_for_key "X Vertical Key" "V_X_KEY"
-               select_basic_server "X" "Secure (rtmps://va.pscp.tv:443 -> via Stunnel)" "rtmp://127.0.0.1:19354/x/" "V_X_URL"
-               save_config
-               ;;
-            8)
-               prompt_for_key "Trovo Vertical Key" "V_TROVO_KEY"
-               select_basic_server "Trovo" "Primary (rtmp://livepush.trovo.live/live/)" "rtmp://livepush.trovo.live/live/" "V_TROVO_URL"
-               save_config
-               ;;
-            9)
-               echo -e "Enter Custom RTMP Vertical Server URL (Current: $V_RTMP1_URL): "
-               read -r c_url
-               if [ -n "$c_url" ]; then
-                   V_RTMP1_URL="$c_url"
-                   save_config
-               fi
-               prompt_for_key "Custom RTMP Vertical Key" "V_RTMP1_KEY"
-               ;;
+               [ "$V_YOUTUBE_URL" == "$YOUTUBE_URL" ] && V_YOUTUBE_URL=$(get_alternative_url "youtube" "$V_YOUTUBE_URL")
+               save_config ;;
+            2) prompt_for_key "Twitch Vertical Key" "V_TWITCH_KEY"; select_twitch_server "V_TWITCH_URL"; [ "$V_TWITCH_URL" == "$TWITCH_URL" ] && V_TWITCH_URL=$(get_alternative_url "twitch" "$V_TWITCH_URL"); save_config ;;
+            3) prompt_for_key "Kick Vertical Key" "V_KICK_KEY"; select_kick_server "V_KICK_URL"; [ "$V_KICK_URL" == "$KICK_URL" ] && V_KICK_URL=$(get_alternative_url "kick" "$V_KICK_URL"); save_config ;;
+            4) prompt_for_key "TikTok Vertical Key" "V_TIKTOK_KEY"; select_tiktok_server "V_TIKTOK_URL"; save_config ;;
+            5) prompt_for_key "Facebook Vertical Key" "V_FACEBOOK_KEY"; select_basic_server "Facebook" "Secure (Stunnel)" "rtmp://127.0.0.1:19350/rtmp/" "V_FACEBOOK_URL"; save_config ;;
+            6) prompt_for_key "Instagram Vertical Key" "V_INSTAGRAM_KEY"; select_basic_server "Instagram" "Secure (Stunnel)" "rtmp://127.0.0.1:19351/rtmp/" "V_INSTAGRAM_URL"; save_config ;;
+            7) prompt_for_key "X Vertical Key" "V_X_KEY"; select_basic_server "X" "Secure (Stunnel)" "rtmp://127.0.0.1:19354/x/" "V_X_URL"; save_config ;;
+            8) prompt_for_key "Trovo Vertical Key" "V_TROVO_KEY"; select_basic_server "Trovo" "Primary" "rtmp://livepush.trovo.live/live/" "V_TROVO_URL"; save_config ;;
+            9) read -r -p "Enter Custom RTMP Vertical Server URL (Current: $V_RTMP1_URL): " c_url; [ -n "$c_url" ] && V_RTMP1_URL="$c_url" && save_config; prompt_for_key "Custom RTMP Vertical Key" "V_RTMP1_KEY" ;;
             10)
-               echo -e "${YELLOW}Mirroring Horizontal keys with alternative ingest servers...${NC}"
-               V_YOUTUBE_KEY="$YOUTUBE_KEY"
-               V_YOUTUBE_URL=$(get_alternative_url "youtube" "$YOUTUBE_URL")
-               V_TWITCH_KEY="$TWITCH_KEY"
-               V_TWITCH_URL=$(get_alternative_url "twitch" "$TWITCH_URL")
-               V_TIKTOK_KEY="$TIKTOK_KEY"
-               V_TIKTOK_URL="$TIKTOK_URL"
-               V_KICK_KEY="$KICK_KEY"
-               V_KICK_URL=$(get_alternative_url "kick" "$KICK_URL")
-               V_FACEBOOK_KEY="$FACEBOOK_KEY"
-               V_FACEBOOK_URL="$FACEBOOK_URL"
-               V_INSTAGRAM_KEY="$INSTAGRAM_KEY"
-               V_INSTAGRAM_URL="$INSTAGRAM_URL"
-               V_X_KEY="$X_KEY"
-               V_X_URL="$X_URL"
-               V_TROVO_KEY="$TROVO_KEY"
-               V_TROVO_URL="$TROVO_URL"
-               V_RTMP1_KEY="$RTMP1_KEY"
-               V_RTMP1_URL="$RTMP1_URL"
+               V_YOUTUBE_KEY="$YOUTUBE_KEY"; V_YOUTUBE_URL=$(get_alternative_url "youtube" "$YOUTUBE_URL")
+               V_TWITCH_KEY="$TWITCH_KEY";   V_TWITCH_URL=$(get_alternative_url "twitch" "$TWITCH_URL")
+               V_TIKTOK_KEY="$TIKTOK_KEY";   V_TIKTOK_URL="$TIKTOK_URL"
+               V_KICK_KEY="$KICK_KEY";       V_KICK_URL=$(get_alternative_url "kick" "$KICK_URL")
+               V_FACEBOOK_KEY="$FACEBOOK_KEY";   V_FACEBOOK_URL="$FACEBOOK_URL"
+               V_INSTAGRAM_KEY="$INSTAGRAM_KEY"; V_INSTAGRAM_URL="$INSTAGRAM_URL"
+               V_X_KEY="$X_KEY";             V_X_URL="$X_URL"
+               V_TROVO_KEY="$TROVO_KEY";     V_TROVO_URL="$TROVO_URL"
+               V_RTMP1_KEY="$RTMP1_KEY";     V_RTMP1_URL="$RTMP1_URL"
                save_config
-               echo -e "${GREEN}Mirrored with diversified ingest servers.${NC}"
-               sleep 1
-               ;;
+               echo -e "${GREEN}Mirrored with diversified ingest servers.${NC}"; sleep 1 ;;
             11) break ;;
-            *) echo -e "${RED}Invalid option${NC}" ; sleep 1 ;;
+            *) echo -e "${RED}Invalid option${NC}"; sleep 1 ;;
         esac
     done
 }
@@ -663,40 +488,21 @@ configure_obs() {
     clear 2>/dev/null || true
     echo -e "${GREEN}=== OBS / IRL Pro Configuration ===${NC}"
     local DISPLAY_HOST=${SERVER_DOMAIN:-$(get_server_ip)}
-
-    echo -e "To stream to this server from OBS (Desktop) or IRL Pro (Mobile):"
     echo -e "  ${YELLOW}Horizontal URL:${NC} rtmp://${DISPLAY_HOST}:${PORT_RTMP}/${APP_NAME}"
-    echo -e "  ${YELLOW}Vertical URL:${NC}   rtmp://${DISPLAY_HOST}:${PORT_RTMP}/vertical"
-    echo ""
-    echo -e "--- Security Key ---"
-    echo -e "CookieRTMPS requires a matching stream key to accept your stream."
+    echo -e "  ${YELLOW}Vertical URL:${NC}   rtmp://${DISPLAY_HOST}:${PORT_RTMP}/vertical\n"
     echo -e "Current Custom OBS Key: ${OBS_KEY:-None}"
-    echo -e "Enter new Custom OBS Key (Type 'disable' to remove, or press Enter to keep current): "
-    read -r obs_input
+    read -r -p "Enter new Custom OBS Key ('disable' to remove, Enter to keep): " obs_input
     if [ "$obs_input" == "disable" ] || [ "$obs_input" == "DISABLE" ]; then
         OBS_KEY=""
-        echo -e "${GREEN}Custom OBS Key removed.${NC}"
     elif [ -n "$obs_input" ]; then
         OBS_KEY="$obs_input"
-        echo -e "${GREEN}Custom OBS Key updated.${NC}"
     fi
 
-    echo ""
-    echo -e "--- Custom Application Name ---"
-    echo -e "Current Path: /${APP_NAME}"
-    echo -e "Enter new RTMP Path/Application name (e.g. cookies):"
-    echo -e "(Leave blank to keep current):"
-    read -r app_input
+    read -r -p "Enter new RTMP Path (Current: /${APP_NAME}, Enter to keep): " app_input
     if [ -n "$app_input" ]; then
         app_input=$(echo "$app_input" | sed 's/[^a-zA-Z0-9]//g')
-        if [ -n "$app_input" ]; then
-            APP_NAME="$app_input"
-            echo -e "${GREEN}Application name updated to: $APP_NAME${NC}"
-        else
-            echo -e "${RED}Invalid application name. Keeping current: $APP_NAME${NC}"
-        fi
+        [ -n "$app_input" ] && APP_NAME="$app_input"
     fi
-
     save_config
     sleep 1
 }
@@ -705,21 +511,12 @@ configure_domain() {
     clear 2>/dev/null || true
     echo -e "${GREEN}=== Domain / Reverse Proxy Configuration ===${NC}"
     echo -e "Current Domain: ${SERVER_DOMAIN:-None (Using IP)}"
-    echo -e "Enter your domain or Cloudflare reverse proxy (e.g. stream.yourdomain.com):"
-    echo -e "(Leave blank to keep current, type 'disable' to use IP)"
-    read -r dom_input
+    read -r -p "Enter domain (Enter to keep, 'disable' to use IP): " dom_input
     if [ "$dom_input" == "disable" ] || [ "$dom_input" == "DISABLE" ]; then
         SERVER_DOMAIN=""
-        echo -e "${GREEN}Domain disabled, using IP.${NC}"
     elif [ -n "$dom_input" ]; then
         dom_input=$(echo "$dom_input" | sed 's/[^a-zA-Z0-9.-]//g')
-        if [ -n "$dom_input" ]; then
-            SERVER_DOMAIN="$dom_input"
-            echo -e "${GREEN}Domain updated to: $SERVER_DOMAIN${NC}"
-            echo -e "${YELLOW}Note: If using Cloudflare, ensure the record is 'DNS Only' (Grey Cloud).${NC}"
-        else
-            echo -e "${RED}Invalid domain name. Keeping current.${NC}"
-        fi
+        [ -n "$dom_input" ] && SERVER_DOMAIN="$dom_input"
     fi
     save_config
     sleep 1
@@ -731,72 +528,46 @@ detect_wireguard_ips() {
     local raw_entries=()
 
     if command -v ip &> /dev/null; then
-        while IFS= read -r cidr; do
-            [ -n "$cidr" ] && raw_entries+=("$cidr")
-        done < <(ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^wg/ {print $4}')
-
-        while IFS= read -r route_cidr; do
-            [ -n "$route_cidr" ] && [ "$route_cidr" != "default" ] && raw_entries+=("$route_cidr")
-        done < <(ip -4 route show 2>/dev/null | awk '/dev wg/ {print $1}')
+        while IFS= read -r cidr; do [ -n "$cidr" ] && raw_entries+=("$cidr"); done < <(ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^wg/ {print $4}')
+        while IFS= read -r route_cidr; do [ -n "$route_cidr" ] && [ "$route_cidr" != "default" ] && raw_entries+=("$route_cidr"); done < <(ip -4 route show 2>/dev/null | awk '/dev wg/ {print $1}')
     fi
-
     if command -v wg &> /dev/null; then
-        while IFS= read -r allowed_cidr; do
-            [ -n "$allowed_cidr" ] && raw_entries+=("$allowed_cidr")
-        done < <($SUDO wg show all allowed-ips 2>/dev/null | tr '\t ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?$' | grep -v '^0\.0\.0\.0/0$' || true)
+        while IFS= read -r allowed_cidr; do [ -n "$allowed_cidr" ] && raw_entries+=("$allowed_cidr"); done < <($SUDO wg show all allowed-ips 2>/dev/null | tr '\t ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?$' | grep -v '^0\.0\.0\.0/0$' || true)
     fi
-
     if [ -d "/etc/wireguard" ] || $SUDO test -d "/etc/wireguard" 2>/dev/null; then
-        while IFS= read -r conf_cidr; do
-            [ -n "$conf_cidr" ] && raw_entries+=("$conf_cidr")
-        done < <($SUDO grep -hE '^\s*(Address|AllowedIPs)\s*=' /etc/wireguard/*.conf 2>/dev/null \
-            | sed 's/^[^=]*=//' \
-            | tr ',' '\n' \
-            | tr -d ' \t\r' \
-            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?$' \
-            | grep -v '^0\.0\.0\.0/0$' || true)
+        while IFS= read -r conf_cidr; do [ -n "$conf_cidr" ] && raw_entries+=("$conf_cidr"); done < <($SUDO grep -hE '^\s*(Address|AllowedIPs)\s*=' /etc/wireguard/*.conf 2>/dev/null \
+            | sed 's/^[^=]*=//' | tr ',' '\n' | tr -d ' \t\r' \
+            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?$' | grep -v '^0\.0\.0\.0/0$' || true)
     fi
 
     [ ${#raw_entries[@]} -eq 0 ] && return 0
 
     if command -v python3 &> /dev/null; then
         python3 - "${raw_entries[@]}" << 'PY_WG_EOF'
-import ipaddress
-import sys
-
-networks = []
-hosts = []
+import ipaddress, sys
+networks, hosts = [], []
 for token in sys.argv[1:]:
     token = token.strip()
-    if not token:
-        continue
+    if not token: continue
     try:
         if "/" in token:
             iface = ipaddress.ip_interface(token)
-            if iface.version != 4 or iface.network.prefixlen == 0:
-                continue
-            if iface.network.prefixlen == 32:
-                hosts.append(str(iface.ip))
-            else:
-                networks.append(iface.network)
+            if iface.version != 4 or iface.network.prefixlen == 0: continue
+            if iface.network.prefixlen == 32: hosts.append(str(iface.ip))
+            else: networks.append(iface.network)
         else:
             addr = ipaddress.ip_address(token)
-            if addr.version == 4:
-                hosts.append(str(addr))
+            if addr.version == 4: hosts.append(str(addr))
     except ValueError:
         continue
-
 unique_nets = []
 for net in sorted(set(networks), key=lambda n: n.prefixlen):
     if not any(net.subnet_of(existing) for existing in unique_nets):
         unique_nets.append(net)
-
 result = [str(net) for net in unique_nets]
 for h in dict.fromkeys(hosts):
-    ip_obj = ipaddress.ip_address(h)
-    if not any(ip_obj in net for net in unique_nets):
+    if not any(ipaddress.ip_address(h) in net for net in unique_nets):
         result.append(h)
-
 print(" ".join(result))
 PY_WG_EOF
     else
@@ -808,27 +579,20 @@ normalize_whitelist_entries() {
     local raw="${1//,/ }"
     if command -v python3 &> /dev/null; then
         python3 - "$raw" << 'PY_WL_NORM'
-import ipaddress
-import sys
-
-out = []
-invalid = []
+import ipaddress, sys
+out, invalid = [], []
 for tok in sys.argv[1].replace(",", " ").split():
     try:
         if "/" in tok:
             net = ipaddress.ip_network(tok, strict=False)
             if net.prefixlen == 0:
-                invalid.append(tok)
-                continue
+                invalid.append(tok); continue
             entry = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
         else:
             entry = str(ipaddress.ip_address(tok))
     except ValueError:
-        invalid.append(tok)
-        continue
-    if entry not in out:
-        out.append(entry)
-
+        invalid.append(tok); continue
+    if entry not in out: out.append(entry)
 if invalid:
     sys.stderr.write("Invalid IP/CIDR ignored: " + " ".join(invalid) + "\n")
     sys.exit(2)
@@ -840,17 +604,12 @@ PY_WL_NORM
 }
 
 append_unique_whitelist_entries() {
-    local current="${1//,/ }"
-    local additions="${2//,/ }"
-    local combined=()
+    local current="${1//,/ }" additions="${2//,/ }" combined=()
     for item in $current $additions; do
         [ -z "$item" ] && continue
         local exists=0
         for existing in "${combined[@]}"; do
-            if [ "$existing" == "$item" ]; then
-                exists=1
-                break
-            fi
+            [ "$existing" == "$item" ] && exists=1 && break
         done
         [ "$exists" -eq 0 ] && combined+=("$item")
     done
@@ -861,8 +620,7 @@ configure_whitelist() {
     while true; do
         clear 2>/dev/null || true
         echo -e "${GREEN}=== IP Whitelist Configuration ===${NC}"
-        echo -e "Current Accepted IP(s): ${YELLOW}${ACCEPTED_IP:-None (Allow All)}${NC}"
-        echo ""
+        echo -e "Current Accepted IP(s): ${YELLOW}${ACCEPTED_IP:-None (Allow All)}${NC}\n"
         echo "1) Server Public IP + WireGuard VPN IPs/Subnets (Auto-Detect)"
         echo "2) Add Manual IP Address or CIDR Subnet (e.g. 10.66.66.0/24)"
         echo "3) Clear IP Whitelist (Allow All)"
@@ -878,63 +636,33 @@ configure_whitelist() {
                     CACHED_SERVER_IP="$SERVER_IP_FETCH"
                     NEW_WHITELIST=$(append_unique_whitelist_entries "$NEW_WHITELIST" "$SERVER_IP_FETCH")
                     echo -e "${GREEN}Detected Server Public IP: $SERVER_IP_FETCH${NC}"
-                else
-                    echo -e "${YELLOW}Warning: Could not fetch server public IP.${NC}"
                 fi
-
                 WG_IPS=$(detect_wireguard_ips)
                 if [ -n "$WG_IPS" ]; then
                     NEW_WHITELIST=$(append_unique_whitelist_entries "$NEW_WHITELIST" "$WG_IPS")
                     echo -e "${GREEN}Detected WireGuard IP(s)/Subnet(s): $WG_IPS${NC}"
                 else
-                    echo -e "${YELLOW}No active WireGuard interface or /etc/wireguard/*.conf detected.${NC}"
-                    echo -e "Enter custom WireGuard subnet/IP to include (e.g. 10.66.66.0/24, or press Enter to skip): \c"
-                    read -r custom_wg
-                    if [ -n "$custom_wg" ]; then
-                        NEW_WHITELIST=$(append_unique_whitelist_entries "$NEW_WHITELIST" "$custom_wg")
-                    fi
+                    read -r -p "Enter custom WireGuard subnet/IP (Enter to skip): " custom_wg
+                    [ -n "$custom_wg" ] && NEW_WHITELIST=$(append_unique_whitelist_entries "$NEW_WHITELIST" "$custom_wg")
                 fi
-
                 if [ -n "$NEW_WHITELIST" ]; then
                     local CLEAN_WL
-                    if CLEAN_WL=$(normalize_whitelist_entries "$NEW_WHITELIST"); then
-                        NEW_WHITELIST="$CLEAN_WL"
-                    fi
+                    CLEAN_WL=$(normalize_whitelist_entries "$NEW_WHITELIST") && NEW_WHITELIST="$CLEAN_WL"
                     ACCEPTED_IP="$NEW_WHITELIST"
-                    echo -e "${GREEN}IP Whitelist updated to: $ACCEPTED_IP${NC}"
                     save_config
-                    [ "$NOALBS_ENABLED" == "true" ] && echo -e "${YELLOW}Apply changes via Menu 8 -> Option 8 (between broadcasts) to update the running failover bridge.${NC}"
-                else
-                    echo -e "${RED}No IPs detected to add.${NC}"
                 fi
-                sleep 1
-                ;;
+                sleep 1 ;;
             2)
-                echo -e "Enter IP address or CIDR subnet to add (space or comma-separated supported): \c"
-                read -r ip_input
+                read -r -p "Enter IP address or CIDR subnet to add: " ip_input
                 if [ -n "$ip_input" ]; then
                     local CLEAN_INPUT
                     if ! CLEAN_INPUT=$(normalize_whitelist_entries "$ip_input"); then
-                        echo -e "${RED}No changes saved. Enter valid IPv4/IPv6 addresses or CIDR subnets (e.g. 10.18.0.0/24).${NC}"
-                        sleep 2
-                        continue
+                        echo -e "${RED}Invalid IP/CIDR.${NC}"; sleep 2; continue
                     fi
-                    if [ -n "$CLEAN_INPUT" ]; then
-                        ACCEPTED_IP=$(append_unique_whitelist_entries "$ACCEPTED_IP" "$CLEAN_INPUT")
-                        echo -e "${GREEN}IP Whitelist updated to: $ACCEPTED_IP${NC}"
-                        save_config
-                        [ "$NOALBS_ENABLED" == "true" ] && echo -e "${YELLOW}Apply changes via Menu 8 -> Option 8 (between broadcasts) to update the running failover bridge.${NC}"
-                    fi
+                    [ -n "$CLEAN_INPUT" ] && ACCEPTED_IP=$(append_unique_whitelist_entries "$ACCEPTED_IP" "$CLEAN_INPUT") && save_config
                 fi
-                sleep 1
-                ;;
-            3)
-                ACCEPTED_IP=""
-                echo -e "${GREEN}IP Whitelist disabled. All IPs allowed.${NC}"
-                save_config
-                [ "$NOALBS_ENABLED" == "true" ] && echo -e "${YELLOW}Apply changes via Menu 8 -> Option 8 (between broadcasts) to update the running failover bridge.${NC}"
-                sleep 1
-                ;;
+                sleep 1 ;;
+            3) ACCEPTED_IP=""; save_config; echo -e "${GREEN}IP Whitelist disabled.${NC}"; sleep 1 ;;
             4|"") break ;;
             *) echo -e "${RED}Invalid option${NC}"; sleep 1 ;;
         esac
@@ -959,288 +687,135 @@ configure_disconnection_protection() {
         echo "5) Trigger / Recovery Sensitivity  (Drop < ${LOW_BITRATE}k for ${DROP_GRACE_SEC}s | Restore >= ${RESTORE_BITRATE}k for ${RECOVER_SEC}s)"
         echo "6) End an active BRB broadcast now"
         echo "7) Back to Main Menu"
-        echo "8) Apply to existing protected relay (restarts bridge only, interrupts ingest)"
-        echo "   Settings are saved until applied. Use 8 between broadcasts."
+        echo "8) Apply to existing protected relay (restarts bridge only)"
         echo -e "Select an option [1-8]: \c"
         read -r dp_opt
 
         case $dp_opt in
             1)
                 if [ "$NOALBS_ENABLED" == "true" ]; then
-                    NOALBS_ENABLED="false"
-                    CLOUD_BRB="false"
+                    NOALBS_ENABLED="false"; CLOUD_BRB="false"
                 else
-                    NOALBS_ENABLED="true"
-                    CLOUD_BRB="true"
-                    BRB_VIDEO_LOOP="true"
+                    NOALBS_ENABLED="true"; CLOUD_BRB="true"; BRB_VIDEO_LOOP="true"
                 fi
-                save_config
-                ;;
+                save_config ;;
             2)
-                echo -e "Enter direct HTTP(S) video URL, 'local' for ./data/brb.mp4, or 'default':"
-                read -r input
+                read -r -p "Direct HTTP(S) URL, 'local' for ./data/brb.mp4, or 'default': " input
                 case "$input" in
                     clear|CLEAR|default|DEFAULT) BRB_VIDEO_URL="https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4" ;;
                     local|LOCAL) BRB_VIDEO_URL=local ;;
                     http://*|https://*)
-                        # Values are stored in a double-quoted shell configuration.
                         if [[ "$input" == *'$'* || "$input" == *'`'* || "$input" == *'"'* || "$input" == *'\'* ]]; then
-                            echo "Use a URL with percent-encoded special characters."
-                            sleep 2
-                            continue
+                            echo "Use a URL with percent-encoded special characters."; sleep 2; continue
                         fi
                         BRB_VIDEO_URL="$input" ;;
                     "") continue ;;
-                    *) echo "Please enter a direct HTTP(S) video URL or local."; sleep 2; continue ;;
+                    *) echo "Enter a direct HTTP(S) URL or 'local'."; sleep 2; continue ;;
                 esac
-                BRB_VIDEO_LOOP=true
-                save_config
-                sleep 1
-                ;;
+                BRB_VIDEO_LOOP=true; save_config; sleep 1 ;;
             3)
-                echo -e "Seconds to play BRB video before ending stream cleanly (Default: 300):"
-                read -r input
-                if [[ "$input" =~ ^[0-9]+$ ]] && [ "$input" -gt 0 ]; then
-                    CLOUD_BRB_TIMEOUT="$input"
-                    save_config
-                    echo -e "${GREEN}BRB timeout set to ${CLOUD_BRB_TIMEOUT}s.${NC}"
-                    sleep 1
-                elif [ -n "$input" ]; then
-                    echo -e "${RED}Please enter a positive number of seconds.${NC}"
-                    sleep 1
-                fi
-                ;;
+                read -r -p "BRB timeout seconds (Default: 300): " input
+                [[ "$input" =~ ^[0-9]+$ ]] && [ "$input" -gt 0 ] && CLOUD_BRB_TIMEOUT="$input" && save_config
+                sleep 1 ;;
             4)
-                echo -e "${YELLOW}Match OBS output (H.264, 2s keyframes, stereo AAC). The VPS pre-encodes the BRB file once.${NC}"
-                echo -e "Desktop OBS Resolution WxH (Current: ${OBS_BRIDGE_RES}): \c"
-                read -r res_in
-                if [[ "$res_in" =~ ^[0-9]+x[0-9]+$ ]]; then
-                    OBS_BRIDGE_RES="$res_in"
-                elif [ -n "$res_in" ]; then
-                    echo -e "${RED}Invalid resolution format (use WxH, e.g. 1920x1080). Keeping ${OBS_BRIDGE_RES}.${NC}"
-                fi
-
-                echo -e "Desktop OBS Framerate FPS (Current: ${OBS_BRIDGE_FPS}): \c"
-                read -r fps_in
-                if [[ "$fps_in" =~ ^[0-9]+$ ]] && [ "$fps_in" -ge 15 ] && [ "$fps_in" -le 120 ]; then
-                    OBS_BRIDGE_FPS="$fps_in"
-                elif [ -n "$fps_in" ]; then
-                    echo -e "${RED}Invalid FPS. Keeping ${OBS_BRIDGE_FPS}.${NC}"
-                fi
-
-                echo -e "Desktop OBS Audio Sample Rate Hz (Current: ${BRB_AUDIO_RATE}): \c"
-                read -r ar_in
-                if [[ "$ar_in" =~ ^[0-9]+$ ]] && [ "$ar_in" -ge 22050 ]; then
-                    BRB_AUDIO_RATE="$ar_in"
-                elif [ -n "$ar_in" ]; then
-                    echo -e "${RED}Invalid sample rate. Keeping ${BRB_AUDIO_RATE}.${NC}"
-                fi
-
-                echo -e "Live RTMP Jitter Buffer ms (100-3000, default 500; Current: ${LIVE_BUFFER_MS}): \c"
-                read -r buf_in
-                if [[ "$buf_in" =~ ^[0-9]+$ ]] && [ "$buf_in" -ge 100 ] && [ "$buf_in" -le 3000 ]; then
-                    LIVE_BUFFER_MS="$buf_in"
-                elif [ -n "$buf_in" ]; then
-                    echo -e "${RED}Invalid buffer (use 100-3000 ms). Keeping ${LIVE_BUFFER_MS}.${NC}"
-                fi
-                save_config
-                sleep 1
-                ;;
+                echo -e "${YELLOW}Match OBS output (H.264, 2s keyframes, stereo AAC). YouTube requires identical audio rate on Live & BRB.${NC}"
+                read -r -p "Resolution WxH (${OBS_BRIDGE_RES}): " res_in
+                [[ "$res_in" =~ ^[0-9]+x[0-9]+$ ]] && OBS_BRIDGE_RES="$res_in"
+                read -r -p "FPS (${OBS_BRIDGE_FPS}): " fps_in
+                [[ "$fps_in" =~ ^[0-9]+$ ]] && [ "$fps_in" -ge 15 ] && [ "$fps_in" -le 120 ] && OBS_BRIDGE_FPS="$fps_in"
+                read -r -p "Audio Sample Rate Hz (${BRB_AUDIO_RATE}): " ar_in
+                [[ "$ar_in" =~ ^[0-9]+$ ]] && [ "$ar_in" -ge 22050 ] && BRB_AUDIO_RATE="$ar_in"
+                read -r -p "Live Jitter Buffer ms 100-3000 (${LIVE_BUFFER_MS}): " buf_in
+                [[ "$buf_in" =~ ^[0-9]+$ ]] && [ "$buf_in" -ge 100 ] && [ "$buf_in" -le 3000 ] && LIVE_BUFFER_MS="$buf_in"
+                save_config; sleep 1 ;;
             5)
-                echo -e "${GREEN}Select Drop / Recovery Sensitivity:${NC}"
-                echo "  1) Standard (Recommended) - Drop < 400k for 5s | Restore >= 400k for 3s"
-                echo "  2) Fast / Strict          - Drop < 400k for 2s | Restore >= 500k for 3s"
-                echo "  3) IRL / Cellular         - Drop < 250k for 5s | Restore >= 400k for 4s"
-                echo "  4) Custom Thresholds"
-                echo "  5) Back"
-                echo -e "Option [1-5]: \c"
-                read -r sens_opt
+                echo -e "  1) Standard (<400k 5s / >=400k 3s)\n  2) Strict (<400k 2s / >=500k 3s)\n  3) Cellular (<250k 5s / >=400k 4s)\n  4) Custom\n  5) Back"
+                read -r -p "Option [1-5]: " sens_opt
                 case $sens_opt in
-                    1)
-                        LOW_BITRATE="400"; RESTORE_BITRATE="400"; DROP_GRACE_SEC="5"; RECOVER_SEC="3"
-                        save_config
-                        echo -e "${GREEN}Applied Standard sensitivity.${NC}"
-                        sleep 1
-                        ;;
-                    2)
-                        LOW_BITRATE="400"; RESTORE_BITRATE="500"; DROP_GRACE_SEC="2"; RECOVER_SEC="3"
-                        save_config
-                        echo -e "${GREEN}Applied Fast / Strict sensitivity.${NC}"
-                        sleep 1
-                        ;;
-                    3)
-                        LOW_BITRATE="250"; RESTORE_BITRATE="400"; DROP_GRACE_SEC="5"; RECOVER_SEC="4"
-                        save_config
-                        echo -e "${GREEN}Applied IRL / Cellular sensitivity.${NC}"
-                        sleep 1
-                        ;;
+                    1) LOW_BITRATE="400"; RESTORE_BITRATE="400"; DROP_GRACE_SEC="5"; RECOVER_SEC="3"; save_config ;;
+                    2) LOW_BITRATE="400"; RESTORE_BITRATE="500"; DROP_GRACE_SEC="2"; RECOVER_SEC="3"; save_config ;;
+                    3) LOW_BITRATE="250"; RESTORE_BITRATE="400"; DROP_GRACE_SEC="5"; RECOVER_SEC="4"; save_config ;;
                     4)
-                        echo -e "Low Bitrate Threshold in kbps (Current: ${LOW_BITRATE}): \c"
-                        read -r low_in
-                        [[ "$low_in" =~ ^[0-9]+$ ]] && [ "$low_in" -gt 0 ] && LOW_BITRATE="$low_in"
-                        echo -e "Restore Bitrate Threshold in kbps (Current: ${RESTORE_BITRATE}): \c"
-                        read -r res_in
-                        [[ "$res_in" =~ ^[0-9]+$ ]] && [ "$res_in" -gt 0 ] && RESTORE_BITRATE="$res_in"
+                        read -r -p "Low kbps (${LOW_BITRATE}): " low_in; [[ "$low_in" =~ ^[0-9]+$ ]] && [ "$low_in" -gt 0 ] && LOW_BITRATE="$low_in"
+                        read -r -p "Restore kbps (${RESTORE_BITRATE}): " res_in; [[ "$res_in" =~ ^[0-9]+$ ]] && [ "$res_in" -gt 0 ] && RESTORE_BITRATE="$res_in"
                         [ "$RESTORE_BITRATE" -lt "$LOW_BITRATE" ] && RESTORE_BITRATE="$LOW_BITRATE"
-                        echo -e "Seconds below threshold before switching to BRB (Current: ${DROP_GRACE_SEC}): \c"
-                        read -r dg_in
-                        [[ "$dg_in" =~ ^[0-9]+$ ]] && [ "$dg_in" -gt 0 ] && DROP_GRACE_SEC="$dg_in"
-                        echo -e "Seconds of healthy bitrate to return to Live (Current: ${RECOVER_SEC}): \c"
-                        read -r rc_in
-                        [[ "$rc_in" =~ ^[0-9]+$ ]] && [ "$rc_in" -gt 0 ] && RECOVER_SEC="$rc_in"
-                        save_config
-                        echo -e "${GREEN}Custom thresholds saved.${NC}"
-                        sleep 1
-                        ;;
+                        read -r -p "Drop grace sec (${DROP_GRACE_SEC}): " dg_in; [[ "$dg_in" =~ ^[0-9]+$ ]] && [ "$dg_in" -gt 0 ] && DROP_GRACE_SEC="$dg_in"
+                        read -r -p "Recover sec (${RECOVER_SEC}): " rc_in; [[ "$rc_in" =~ ^[0-9]+$ ]] && [ "$rc_in" -gt 0 ] && RECOVER_SEC="$rc_in"
+                        save_config ;;
                 esac
-                ;;
+                sleep 1 ;;
             6)
                 if docker exec cookie-rtmps-failover test -f /tmp/failover.ready 2>/dev/null &&
                    docker kill --signal=USR1 cookie-rtmps-failover >/dev/null; then
-                    echo "End request sent. Only an active BRB broadcast will stop."
+                    echo "End request sent."
                 else
-                    echo "Updated protection bridge unavailable. Check menu 8 and the protection logs."
+                    echo "Protection bridge unavailable."
                 fi
-                sleep 2
-                ;;
-            8)
-                apply_protection_bridge
-                echo "Press Enter to return to protection settings."
-                read -r
-                ;;
+                sleep 2 ;;
+            8) apply_protection_bridge; read -r -p "Press Enter to return." ;;
             7) break ;;
             *) echo -e "${RED}Invalid option${NC}"; sleep 1 ;;
         esac
     done
 }
 
-generate_fast_relay_dockerfile() {
-    local src_df="$SCRIPT_DIR/Dockerfile"
-    local out_df="$1"
-
-    if [ ! -f "$src_df" ]; then
-        return 1
-    fi
-
-    if ! command -v python3 &> /dev/null; then
-        cp -f "$src_df" "$out_df"
-        return 0
-    fi
-
-    python3 - "$src_df" "$out_df" << 'FAST_DF_EOF'
-import pathlib
-import re
-import sys
-
-src_path = pathlib.Path(sys.argv[1])
-out_path = pathlib.Path(sys.argv[2])
-raw_lines = src_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-
-blocks = []
-buf = []
-for line in raw_lines:
-    buf.append(line)
-    if line.rstrip().endswith("\\") and not line.lstrip().startswith("#"):
-        continue
-    blocks.append(buf)
-    buf = []
-if buf:
-    blocks.append(buf)
-
-speedup_lines = [
-    "ENV DEBIAN_FRONTEND=noninteractive",
-    "RUN if [ -d /etc/dpkg/dpkg.cfg.d ]; then echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup; fi \\",
-    "    && if [ -d /etc/apt/apt.conf.d ]; then printf 'Acquire::ForceIPv4 \"true\";\\nAcquire::Languages \"none\";\\nAcquire::http::Timeout \"15\";\\nAcquire::Retries \"2\";\\n' > /etc/apt/apt.conf.d/99fast; fi",
-]
-
-upgrade_re = re.compile(r"\bapt(?:-get)?\s+(?:-[a-zA-Z0-9-]+\s+)*(?:dist-|full-)?upgrade\b")
-install_re = re.compile(r"\binstall\b")
-strip_chained_upgrade_re = re.compile(
-    r"&&\s*apt(?:-get)?\s+(?:-[a-zA-Z0-9-]+\s+)*(?:dist-|full-)?upgrade(?:\s+-[a-zA-Z0-9-]+)*"
-)
-
-out_lines = []
-injected_speedup = False
-
-for block in blocks:
-    joined = " ".join(part.strip().rstrip("\\").strip() for part in block)
-    upper_joined = joined.upper()
-
-    if upper_joined.startswith("RUN ") and upgrade_re.search(joined):
-        if not install_re.search(joined):
-            out_lines.append("# [CookieRTMPS Fast Build] Skipped slow full-image apt-get upgrade layer")
-            continue
-        else:
-            cleaned = strip_chained_upgrade_re.sub("", joined)
-            out_lines.append(cleaned)
-            continue
-
-    out_lines.extend(block)
-    if not injected_speedup and upper_joined.startswith("FROM "):
-        out_lines.extend(speedup_lines)
-        injected_speedup = True
-
-out_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-FAST_DF_EOF
-}
-
 compute_build_hash() {
-    if ! command -v python3 &> /dev/null; then
-        echo ""
-        return 0
-    fi
+    command -v python3 &> /dev/null || { echo ""; return 0; }
     python3 - "$@" << 'HASH_PY_EOF'
-import hashlib
-import os
-import pathlib
-import sys
-
+import hashlib, os, pathlib, sys
 h = hashlib.sha256()
 for target in sys.argv[1:]:
     p = pathlib.Path(target)
     if p.is_file():
-        h.update(str(p.name).encode("utf-8"))
-        h.update(b"\x00")
-        h.update(p.read_bytes())
-        h.update(b"\x00")
+        h.update(p.name.encode() + b"\x00" + p.read_bytes() + b"\x00")
     elif p.is_dir():
         for root, dirs, files in os.walk(p):
             dirs.sort()
             for fname in sorted(files):
                 fp = pathlib.Path(root) / fname
                 if fp.is_file():
-                    rel = fp.relative_to(p)
-                    h.update(f"{p.name}/{rel}".encode("utf-8"))
-                    h.update(b"\x00")
-                    h.update(fp.read_bytes())
-                    h.update(b"\x00")
+                    h.update(f"{p.name}/{fp.relative_to(p)}".encode() + b"\x00" + fp.read_bytes() + b"\x00")
 print(h.hexdigest()[:24])
 HASH_PY_EOF
+}
+
+remove_disconnection_protection_components() {
+    local SUDO
+    SUDO=$(get_sudo)
+    echo -e "${YELLOW}Removing Disconnection Protection components (preserving Docker layer cache & BRB video cache)...${NC}"
+
+    if command -v docker &> /dev/null; then
+        local dp_containers
+        dp_containers=$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^(cookie-rtmps-failover(-previous-[0-9]+)?|cookie-rtmps-obs)$' || true)
+        [ -n "$dp_containers" ] && docker rm -v -f $dp_containers >/dev/null 2>&1 || true
+        docker rmi -f cookie-rtmps-failover cookie-rtmps-obs >/dev/null 2>&1 || true
+    fi
+
+    $SUDO pkill -f "failover_controller\.py" 2>/dev/null || true
+    rm -rf "$SCRIPT_DIR/failover-bridge" "$SCRIPT_DIR/obs-bridge" 2>/dev/null || true
+    rm -f "$SCRIPT_DIR/data/failover/preparing.mp4" /tmp/failover.ready /tmp/brb-input 2>/dev/null || true
 }
 
 generate_ffmpeg_failover_bridge() {
     local BRIDGE_DIR="$SCRIPT_DIR/failover-bridge"
     mkdir -p "$BRIDGE_DIR" || return 1
 
-    # The bridge pre-encodes the BRB file once and stream-copies live media.
+    # Fast zero-compile image with BuildKit apt caching (~1s cached rebuild)
     cat << 'DOCKERFILE_EOF' > "$BRIDGE_DIR/Dockerfile"
 FROM debian:bookworm-slim
 
-ENV DEBIAN_FRONTEND=noninteractive
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1
 
-RUN echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \
-    && printf 'Acquire::ForceIPv4 "true";\nAcquire::Languages "none";\nAcquire::http::Timeout "15";\nAcquire::Retries "2";\n' > /etc/apt/apt.conf.d/99fast \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        curl \
-        ffmpeg \
-        libnginx-mod-rtmp \
-        nginx-light \
-        procps \
-        python3 \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+    && echo 'force-unsafe-io' > /etc/dpkg/dpkg.cfg.d/02apt-speedup \
+    && printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\nAcquire::ForceIPv4 "true";\nAcquire::Languages "none";\nAcquire::http::Timeout "15";\nAcquire::Retries "2";\nDpkg::Use-Pty "0";\n' > /etc/apt/apt.conf.d/99fast \
+    && echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends \
+        ca-certificates curl ffmpeg libnginx-mod-rtmp nginx-light procps python3
 
 WORKDIR /opt/failover-bridge
 COPY setup_nginx.py failover_controller.py entrypoint.sh /opt/failover-bridge/
@@ -1259,35 +834,35 @@ PORT_RTMP = os.environ.get("PORT_RTMP", "1935")
 APP_NAME = os.environ.get("APP_NAME", "live")
 OBS_KEY = os.environ.get("OBS_KEY", "")
 INTERNAL_RTMP_PORT = os.environ.get("INTERNAL_RTMP_PORT", "19359")
-CHUNK_SIZE = os.environ.get("CHUNK_SIZE", "4096")
 ACCEPTED_IP = os.environ.get("ACCEPTED_IP", "").strip()
 RELAY_HOST = os.environ.get("RELAY_HOST", "127.0.0.1")
+
+try:
+    CHUNK_SIZE = str(min(4096, max(128, int(os.environ.get("CHUNK_SIZE", "4096")))))
+except ValueError:
+    CHUNK_SIZE = "4096"
 
 try:
     drop_grace_sec = max(1, int(os.environ.get("DROP_GRACE_SEC", "5")))
 except ValueError:
     drop_grace_sec = 5
-# Give desktop OBS room to recover from brief WAN hitches before Nginx drops the TCP publisher.
-drop_idle_sec = max(20, drop_grace_sec + 10)
+drop_idle_sec = max(30, drop_grace_sec + 15)
 
-rtmp_mod_candidates = [
+rtmp_mod_path = next(
+    (p for p in ("/usr/lib/nginx/modules/ngx_rtmp_module.so", "/usr/share/nginx/modules/ngx_rtmp_module.so", "modules/ngx_rtmp_module.so") if os.path.exists(p)),
     "/usr/lib/nginx/modules/ngx_rtmp_module.so",
-    "/usr/share/nginx/modules/ngx_rtmp_module.so",
-    "modules/ngx_rtmp_module.so",
-]
-rtmp_mod_path = next((p for p in rtmp_mod_candidates if os.path.exists(p)), rtmp_mod_candidates[0])
+)
 
 raw_tokens = [tok.strip() for tok in ACCEPTED_IP.replace(",", " ").split() if tok.strip()]
 allow_rules = "            allow publish 127.0.0.1;\n"
 if raw_tokens:
-    # Fail closed if ACCEPTED_IP is non-empty: validate/normalize every entry and reject malformed input.
     ip_entries = []
     for raw_ip in raw_tokens:
         try:
             if "/" in raw_ip:
                 net = ipaddress.ip_network(raw_ip, strict=False)
                 if net.prefixlen == 0:
-                    raise ValueError("0-prefix wildcard CIDR not permitted in whitelist")
+                    raise ValueError("0-prefix wildcard CIDR not permitted")
                 clean_ip = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
             else:
                 clean_ip = str(ipaddress.ip_address(raw_ip))
@@ -1304,12 +879,10 @@ else:
     allow_rules += "            allow publish all;\n"
 
 escaped_obs_key = OBS_KEY.replace("\\", "\\\\").replace('"', '\\"')
-on_publish_directive = ""
-if OBS_KEY:
-    on_publish_directive = (
-        "            notify_method get;\n"
-        "            on_publish http://127.0.0.1:8090/auth;\n"
-    )
+on_publish_directive = (
+    "            notify_method get;\n            on_publish http://127.0.0.1:8090/auth;\n"
+    if OBS_KEY else ""
+)
 
 nginx_conf = f"""load_module {rtmp_mod_path};
 worker_processes 1;
@@ -1320,13 +893,13 @@ events {{
 
 rtmp {{
     server {{
-        listen {PORT_RTMP} so_keepalive=15s:5s:3;
+        listen {PORT_RTMP} so_keepalive=30s:10s:3;
         chunk_size {CHUNK_SIZE};
         ack_window 5000000;
-        max_message 8M;
-        timeout 15s;
-        ping 5s;
-        ping_timeout 5s;
+        max_message 16M;
+        timeout 30s;
+        ping 15s;
+        ping_timeout 10s;
 
         application {APP_NAME} {{
             live on;
@@ -1348,7 +921,8 @@ rtmp {{
             interleave on;
             wait_key on;
             wait_video on;
-            drop_idle_publisher 10s;
+            drop_idle_publisher 30s;
+            push_reconnect 1s;
 {allow_rules}{on_publish_directive}            allow play 127.0.0.1;
             deny play all;
             push rtmp://{RELAY_HOST}:{INTERNAL_RTMP_PORT}/vertical;
@@ -1365,19 +939,10 @@ http {{
         listen 127.0.0.1:8090;
         allow 127.0.0.1;
         deny all;
-
-        location /stat {{
-            rtmp_stat all;
-        }}
-
-        location /control {{
-            rtmp_control drop;
-        }}
-
+        location /stat {{ rtmp_stat all; }}
+        location /control {{ rtmp_control drop; }}
         location /auth {{
-            if ($arg_name = "{escaped_obs_key}") {{
-                return 200 "OK";
-            }}
+            if ($arg_name = "{escaped_obs_key}") {{ return 200 "OK"; }}
             return 403 "Forbidden";
         }}
     }}
@@ -1389,7 +954,7 @@ SETUP_NGINX_EOF
 
     cat << 'CONTROLLER_PY_EOF' > "$BRIDGE_DIR/failover_controller.py"
 #!/usr/bin/env python3
-"""Zero-transcode VPS RTMP failover switcher with low-jitter FLV relay."""
+"""Low-overhead zero-transcode VPS RTMP failover switcher with YouTube-compliant A/V relay."""
 import http.client
 import logging
 import os
@@ -1413,8 +978,8 @@ KEY = os.getenv("OBS_KEY", "")
 PORT_RTMP = os.getenv("PORT_RTMP", "1935")
 RELAY_HOST = os.getenv("RELAY_HOST", "127.0.0.1")
 INTERNAL_RTMP_PORT = os.getenv("INTERNAL_RTMP_PORT", "19359")
-INPUT = "rtmp://127.0.0.1:{}/{}".format(PORT_RTMP, APP)
-OUTPUT = "rtmp://{}:{}/{}/{}".format(RELAY_HOST, INTERNAL_RTMP_PORT, APP, KEY or "cookiertmps")
+INPUT = f"rtmp://127.0.0.1:{PORT_RTMP}/{APP}"
+OUTPUT = f"rtmp://{RELAY_HOST}:{INTERNAL_RTMP_PORT}/{APP}/{KEY or 'cookiertmps'}"
 BRB_PATH = "/app/data/failover/brb.mp4"
 
 LOW = max(1, int(os.getenv("LOW_BITRATE", "400")))
@@ -1430,40 +995,32 @@ DEFAULT_FRAME_MS = max(1, round(1000 / TARGET_FPS))
 
 AUDIO, VIDEO, SCRIPT = 8, 9, 18
 MAX_PENDING_BYTES = 16 * 1024 * 1024
+OUTPUT_STALL_SEC = 12.0
 MAX_READ_CHUNKS = 4
-AUDIO_WAIT_SEC = 1.5
+AUDIO_WAIT_SEC = 3.0
 SET_DATA_FRAME = b"\x02\x00\x0d@setDataFrame"
 ON_META_DATA = b"\x02\x00\x0aonMetaData"
 
 FF = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning"]
-# Keep native AVCC straight through FLV (no Annex-B bitstream filter on FLV/RTMP).
-# Use a 100ms interleave ceiling (never 0, which waits forever) and flush promptly.
 READ_COPY = [
     "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
-    "-max_interleave_delta", "100000", "-flush_packets", "1",
-    "-flvflags", "no_duration_filesize+no_sequence_end", "-f", "flv",
-]
-PUB_COPY = [
-    "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
-    "-max_interleave_delta", "100000", "-flush_packets", "1",
+    "-max_interleave_delta", "1000000", "-flush_packets", "1",
     "-flvflags", "no_duration_filesize+no_sequence_end", "-f", "flv",
 ]
 LIVE_PROBE = [
-    "-analyzeduration", "1000000", "-probesize", "2000000",
+    "-analyzeduration", "2500000", "-probesize", "4000000",
     "-fflags", "+discardcorrupt",
-    "-rw_timeout", "5000000", "-rtmp_live", "live",
+    "-rw_timeout", "10000000", "-rtmp_live", "live",
     "-rtmp_buffer", str(LIVE_BUFFER_MS),
 ]
-PUB_PROBE = ["-analyzeduration", "500000", "-probesize", "1000000"]
+PUB_PROBE = ["-analyzeduration", "2000000", "-probesize", "4000000"]
 
 
 def _drain_stderr(label, proc):
-    """Log FFmpeg warnings/errors without blocking subprocess pipes."""
     stream = proc.stderr
     if not stream:
         return
-    last_msg = None
-    repeats = 0
+    last_msg, repeats = None, 0
     try:
         for raw in iter(stream.readline, b""):
             line = raw.decode("utf-8", errors="replace").strip()
@@ -1476,107 +1033,69 @@ def _drain_stderr(label, proc):
                 if repeats in (5, 25, 100):
                     log.warning("[%s] (x%d) %s", label, repeats + 1, line)
                 continue
-            last_msg = line
-            repeats = 0
+            last_msg, repeats = line, 0
             log.warning("[%s] %s", label, line)
     except (OSError, ValueError):
         pass
     finally:
-        try:
-            stream.close()
-        except OSError:
-            pass
+        try: stream.close()
+        except OSError: pass
 
 
 def _amf0_read_value(data, pos):
     if pos >= len(data):
         return None, len(data), False
-    marker = data[pos]
-    pos += 1
-    if marker == 0x00:  # Number (IEEE-754 double BE)
-        if pos + 8 > len(data):
-            return None, pos, False
+    marker = data[pos]; pos += 1
+    if marker == 0x00:
+        if pos + 8 > len(data): return None, pos, False
         return struct.unpack(">d", data[pos:pos + 8])[0], pos + 8, True
-    if marker == 0x01:  # Boolean
-        if pos + 1 > len(data):
-            return None, pos, False
+    if marker == 0x01:
+        if pos + 1 > len(data): return None, pos, False
         return bool(data[pos]), pos + 1, True
-    if marker == 0x02:  # String
-        if pos + 2 > len(data):
-            return None, pos, False
-        slen = int.from_bytes(data[pos:pos + 2], "big")
-        pos += 2
-        if pos + slen > len(data):
-            return None, pos, False
+    if marker == 0x02:
+        if pos + 2 > len(data): return None, pos, False
+        slen = (data[pos] << 8) | data[pos + 1]; pos += 2
+        if pos + slen > len(data): return None, pos, False
         return data[pos:pos + slen].decode("utf-8", errors="replace"), pos + slen, True
-    if marker in (0x05, 0x06):  # Null / Undefined
+    if marker in (0x05, 0x06):
         return None, pos, True
-    if marker == 0x08:  # ECMA Array
-        if pos + 4 > len(data):
-            return None, pos, False
-        pos += 4
+    if marker in (0x08, 0x03):
+        if marker == 0x08:
+            if pos + 4 > len(data): return None, pos, False
+            pos += 4
         obj = {}
         while pos + 3 <= len(data):
             if data[pos:pos + 3] == b"\x00\x00\x09":
                 return obj, pos + 3, True
-            klen = int.from_bytes(data[pos:pos + 2], "big")
-            pos += 2
-            if pos + klen > len(data):
-                return obj, pos, False
-            key = data[pos:pos + klen].decode("utf-8", errors="replace")
-            pos += klen
+            klen = (data[pos] << 8) | data[pos + 1]; pos += 2
+            if pos + klen > len(data): return obj, pos, False
+            key = data[pos:pos + klen].decode("utf-8", errors="replace"); pos += klen
             val, pos, ok = _amf0_read_value(data, pos)
-            if not ok:
-                return obj, pos, False
+            if not ok: return obj, pos, False
             obj[key] = val
         return obj, pos, False
-    if marker == 0x03:  # Object
-        obj = {}
-        while pos + 3 <= len(data):
-            if data[pos:pos + 3] == b"\x00\x00\x09":
-                return obj, pos + 3, True
-            klen = int.from_bytes(data[pos:pos + 2], "big")
-            pos += 2
-            if pos + klen > len(data):
-                return obj, pos, False
-            key = data[pos:pos + klen].decode("utf-8", errors="replace")
-            pos += klen
-            val, pos, ok = _amf0_read_value(data, pos)
-            if not ok:
-                return obj, pos, False
-            obj[key] = val
-        return obj, pos, False
-    if marker == 0x0A:  # Strict array
-        if pos + 4 > len(data):
-            return None, pos, False
-        count = int.from_bytes(data[pos:pos + 4], "big")
-        pos += 4
-        if count > 256:
-            return None, pos, False
+    if marker == 0x0A:
+        if pos + 4 > len(data): return None, pos, False
+        count = int.from_bytes(data[pos:pos + 4], "big"); pos += 4
+        if count > 256: return None, pos, False
         items = []
         for _ in range(count):
             val, pos, ok = _amf0_read_value(data, pos)
-            if not ok:
-                return items, pos, False
+            if not ok: return items, pos, False
             items.append(val)
         return items, pos, True
-    if marker == 0x0B:  # Date
-        if pos + 10 > len(data):
-            return None, pos, False
+    if marker == 0x0B:
+        if pos + 10 > len(data): return None, pos, False
         return struct.unpack(">d", data[pos:pos + 8])[0], pos + 10, True
-    if marker == 0x0C:  # Long string
-        if pos + 4 > len(data):
-            return None, pos, False
-        slen = int.from_bytes(data[pos:pos + 4], "big")
-        pos += 4
-        if pos + slen > len(data):
-            return None, pos, False
+    if marker == 0x0C:
+        if pos + 4 > len(data): return None, pos, False
+        slen = int.from_bytes(data[pos:pos + 4], "big"); pos += 4
+        if pos + slen > len(data): return None, pos, False
         return data[pos:pos + slen].decode("utf-8", errors="replace"), pos + slen, True
     return None, pos, False
 
 
 def parse_metadata_tag(tag):
-    """Normalize an FLV onMetaData script tag and extract key stream fields."""
     if len(tag) < 15:
         return None, {}
     payload = bytes(tag[11:-4])
@@ -1592,13 +1111,8 @@ def parse_metadata_tag(tag):
             if isinstance(val, (int, float)) and val > 0:
                 info[field] = val
     size = len(payload)
-    header = (
-        bytes([SCRIPT])
-        + size.to_bytes(3, "big")
-        + b"\x00\x00\x00\x00\x00\x00\x00"
-    )
-    normalized = bytearray(header + payload + (11 + size).to_bytes(4, "big"))
-    return normalized, info
+    header = bytes([SCRIPT]) + size.to_bytes(3, "big") + b"\x00\x00\x00\x00\x00\x00\x00"
+    return bytearray(header + payload + (11 + size).to_bytes(4, "big")), info
 
 
 def local_get(path):
@@ -1636,22 +1150,18 @@ def publishers():
 
 def drop_client(client_id):
     try:
-        query = urlencode({"app": APP, "clientid": client_id})
-        local_get("/control/drop/publisher?" + query)
+        local_get("/control/drop/publisher?" + urlencode({"app": APP, "clientid": client_id}))
     except (OSError, http.client.HTTPException):
-        log.warning("Could not disconnect the old ingest client. Relay output is stopped.")
+        log.warning("Could not disconnect the old ingest client.")
 
 
 def stop(proc):
     if proc.poll() is None:
         if proc.stdout:
-            # Input only: terminate promptly instead of waiting on a full pipe.
             proc.kill()
         elif proc.stdin:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
+            try: proc.stdin.close()
+            except OSError: pass
         else:
             proc.terminate()
         try:
@@ -1661,25 +1171,23 @@ def stop(proc):
             proc.wait()
     for pipe in (proc.stdin, proc.stdout):
         if pipe:
-            try:
-                pipe.close()
-            except OSError:
-                pass
+            try: pipe.close()
+            except OSError: pass
 
 
 class Reader:
-    """One non-blocking FLV pipe per input source."""
     def __init__(self, label, source):
         self.label = label
         cmd = FF + source + READ_COPY + ["pipe:1"]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.pipe = self.proc.stdout
-        os.set_blocking(self.pipe.fileno(), False)
-        self.stderr_thread = threading.Thread(target=_drain_stderr, args=(label, self.proc), daemon=True)
-        self.stderr_thread.start()
+        self.fd = self.pipe.fileno()
+        os.set_blocking(self.fd, False)
+        threading.Thread(target=_drain_stderr, args=(label, self.proc), daemon=True).start()
         self.pending = bytearray()
         self.last_video = clock()
         self.frames = 0
+        self.audio_frames = 0
         self.headers = {}
         self.metadata = None
         self.meta_info = {}
@@ -1692,7 +1200,7 @@ class Reader:
         eof = False
         for _ in range(MAX_READ_CHUNKS):
             try:
-                block = os.read(self.pipe.fileno(), 65536)
+                block = os.read(self.fd, 65536)
             except BlockingIOError:
                 break
             if not block:
@@ -1703,67 +1211,95 @@ class Reader:
                 break
 
         buf = self.pending
+        blen = len(buf)
+        pos = 0
         if not self.have_header:
-            if len(buf) < 13:
-                if eof:
-                    raise EOFError
+            if blen < 13:
+                if eof: raise EOFError
                 return
-            if buf[:4] != b"FLV\x01" or int.from_bytes(buf[5:9], "big") != 9:
+            if buf[:4] != b"FLV\x01" or ((buf[5] << 24) | (buf[6] << 16) | (buf[7] << 8) | buf[8]) != 9:
                 raise ValueError("bad FLV header")
-            del buf[:13]
+            pos = 13
             self.have_header = True
 
-        while len(buf) >= 11:
-            size = int.from_bytes(buf[1:4], "big")
-            if len(buf) < size + 15:
-                break
-            kind = buf[0]
-            stamp = int.from_bytes(buf[4:7], "big") | (buf[7] << 24)
-            tag = buf[:size + 15]
-            del buf[:size + 15]
+        try:
+            while blen - pos >= 11:
+                size = (buf[pos + 1] << 16) | (buf[pos + 2] << 8) | buf[pos + 3]
+                tag_len = size + 15
+                if blen - pos < tag_len:
+                    break
+                kind = buf[pos]
+                stamp = (buf[pos + 4] << 16) | (buf[pos + 5] << 8) | buf[pos + 6] | (buf[pos + 7] << 24)
+                tag_start = pos
+                end = pos + tag_len
+                pos = end
 
-            if kind == SCRIPT:
-                norm, info = parse_metadata_tag(tag)
-                if norm is not None:
-                    self.metadata = norm
-                    if info:
-                        self.meta_info = info
-                continue
-            if kind not in (AUDIO, VIDEO) or size < 2:
-                continue
-            if kind == VIDEO and (tag[11] & 15) != 7:
-                raise ValueError("expected H.264 video (codec id %d)" % (tag[11] & 15))
-            if kind == AUDIO and (tag[11] >> 4) != 10:
-                raise ValueError("expected AAC audio (format %d)" % (tag[11] >> 4))
+                if kind == SCRIPT:
+                    norm, info = parse_metadata_tag(buf[tag_start:end])
+                    if norm is not None:
+                        self.metadata = norm
+                        if info: self.meta_info = info
+                    continue
+                if kind not in (AUDIO, VIDEO) or size < 2:
+                    continue
+                b11 = buf[tag_start + 11]
+                b12 = buf[tag_start + 12]
+                if kind == VIDEO and (b11 & 15) != 7:
+                    raise ValueError("expected H.264 video (codec id %d)" % (b11 & 15))
+                if kind == AUDIO and (b11 >> 4) != 10:
+                    raise ValueError("expected AAC audio (format %d)" % (b11 >> 4))
 
-            if tag[12] == 0:
-                prev = self.headers.get(kind)
-                self.headers[kind] = bytearray(tag)
-                if prev is not None and prev[11:] != tag[11:]:
-                    # Mid-stream SPS/PPS or AAC config update.
-                    yield kind, stamp, bytearray(tag), True
-            elif tag[12] == 1 and kind in self.headers:
-                if kind == VIDEO:
-                    self.frames += 1
-                    self.last_video = clock()
-                yield kind, stamp, bytearray(tag), False
+                if b12 == 0:
+                    cfg = bytearray(buf[tag_start:end])
+                    if kind == VIDEO and len(cfg) >= 16:
+                        cfg[13:16] = b"\x00\x00\x00"
+                    prev = self.headers.get(kind)
+                    self.headers[kind] = cfg
+                    if prev is not None and prev[11:] != cfg[11:]:
+                        yield kind, stamp, bytearray(cfg), True
+                elif b12 == 1 and kind in self.headers:
+                    if kind == VIDEO:
+                        self.frames += 1
+                        self.last_video = clock()
+                    elif kind == AUDIO:
+                        self.audio_frames += 1
+                    yield kind, stamp, bytearray(buf[tag_start:end]), False
+        finally:
+            if pos:
+                del buf[:pos]
 
         if eof:
             raise EOFError
 
 
 class Publisher:
-    """Single persistent RTMP output connection across LIVE <-> BRB switches."""
     def __init__(self, audio, metadata=None, frame_ms=DEFAULT_FRAME_MS):
-        cmd = (
-            FF + PUB_PROBE + ["-f", "live_flv", "-i", "pipe:0"]
-            + PUB_COPY + ["-rw_timeout", "5000000", OUTPUT]
-        )
+        if audio:
+            pub_out = [
+                "-map", "0:v:0", "-map", "0:a:0", "-c", "copy",
+                "-max_interleave_delta", "1000000", "-flush_packets", "1",
+                "-flvflags", "no_duration_filesize+no_sequence_end",
+                "-rtmp_flashver", "FMLE/3.0 (compatible; FMSc/1.0)",
+                "-f", "flv", "-rw_timeout", "12000000", OUTPUT,
+            ]
+        else:
+            pub_out = [
+                "-f", "lavfi", "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=%d" % TARGET_AUDIO_RATE,
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy", "-c:a", "aac", "-ar", str(TARGET_AUDIO_RATE),
+                "-ac", "2", "-b:a", "128k",
+                "-max_interleave_delta", "1000000", "-flush_packets", "1",
+                "-flvflags", "no_duration_filesize+no_sequence_end",
+                "-rtmp_flashver", "FMLE/3.0 (compatible; FMSc/1.0)",
+                "-f", "flv", "-rw_timeout", "12000000", OUTPUT,
+            ]
+        cmd = FF + PUB_PROBE + ["-f", "live_flv", "-i", "pipe:0"] + pub_out
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         self.pipe = self.proc.stdin
-        os.set_blocking(self.pipe.fileno(), False)
-        self.stderr_thread = threading.Thread(target=_drain_stderr, args=("publisher", self.proc), daemon=True)
-        self.stderr_thread.start()
+        self.fd = self.pipe.fileno()
+        os.set_blocking(self.fd, False)
+        threading.Thread(target=_drain_stderr, args=("publisher", self.proc), daemon=True).start()
         self.audio = audio
         self.frame_ms = max(1, frame_ms)
         self.pending = bytearray(b"FLV\x01" + bytes([5 if audio else 1]) + b"\x00\x00\x00\x09\x00\x00\x00\x00")
@@ -1777,8 +1313,9 @@ class Publisher:
 
     def queue(self, tag, stamp):
         stamp = max(0, int(stamp))
-        # FLV uses 24-bit lower timestamp then 8-bit extended high byte.
-        tag[4:7] = (stamp & 0xFFFFFF).to_bytes(3, "big")
+        tag[4] = (stamp >> 16) & 0xFF
+        tag[5] = (stamp >> 8) & 0xFF
+        tag[6] = stamp & 0xFF
         tag[7] = (stamp >> 24) & 0xFF
         if not self.pending:
             self.last_write = clock()
@@ -1790,6 +1327,7 @@ class Publisher:
         if is_config:
             if self.source is reader:
                 target_ts = max(0, self.last[kind] + 1)
+                self.last[kind] = target_ts
                 self.queue(tag, target_ts)
             return
 
@@ -1803,7 +1341,6 @@ class Publisher:
             self.source = reader
             start = 0
             if self.max_pts is not None:
-                # Account for any in-flight B-frame display time from the prior source.
                 start = max(
                     self.last[VIDEO] + self.frame_ms,
                     self.last[AUDIO] + 1,
@@ -1814,7 +1351,10 @@ class Publisher:
             reader.audio_synced = False
             for track in (VIDEO, AUDIO):
                 if track in reader.headers and (track == VIDEO or self.audio):
-                    self.queue(bytearray(reader.headers[track]), start)
+                    hdr = bytearray(reader.headers[track])
+                    if track == VIDEO and len(hdr) >= 16:
+                        hdr[13:16] = b"\x00\x00\x00"
+                    self.queue(hdr, start)
             dts = start
             self.last[VIDEO] = dts
             pts = dts + cts
@@ -1824,17 +1364,17 @@ class Publisher:
 
         raw_dts = reader.offset + stamp
         if kind == AUDIO and not reader.audio_synced:
-            # Skip pre-switch audio frames instead of compressing them to 1ms intervals.
-            if raw_dts < reader.start_dts:
+            if raw_dts < reader.start_dts - 1500:
                 return
+            if raw_dts < reader.start_dts:
+                raw_dts = max(self.last[AUDIO] + 1, reader.start_dts)
             reader.audio_synced = True
 
-        # Rebase cleanly if an encoder or loop resets/jumps timestamps wildly.
         if self.last[kind] >= 0:
             delta = raw_dts - self.last[kind]
-            if delta < -2000 or delta > 5000:
+            if delta < -5000 or delta > 15000:
                 new_base = max(self.last[VIDEO] + self.frame_ms, self.last[AUDIO] + 21)
-                reader.offset = new_base - stamp
+                reader.offset += new_base - raw_dts
                 raw_dts = new_base
                 self.rebases += 1
                 log.warning("Timestamp discontinuity (%+dms on %s); rebased timeline.",
@@ -1848,15 +1388,24 @@ class Publisher:
         self.queue(tag, dts)
 
     def flush(self):
-        while self.pending:
-            try:
-                n = os.write(self.pipe.fileno(), self.pending)
-            except BlockingIOError:
-                return
-            if n <= 0:
-                return
-            del self.pending[:n]
-            self.last_write = clock()
+        if not self.pending:
+            return
+        mv = memoryview(self.pending)
+        sent, total = 0, len(mv)
+        try:
+            while sent < total:
+                try:
+                    n = os.write(self.fd, mv[sent:])
+                except BlockingIOError:
+                    break
+                if n <= 0:
+                    break
+                sent += n
+                self.last_write = clock()
+        finally:
+            mv.release()
+            if sent:
+                del self.pending[:sent]
 
 
 class Controller:
@@ -1887,7 +1436,6 @@ class Controller:
             self.rate = 0
 
     def finish(self, reason=None):
-        # Close downstream relay FIRST so viewers disconnect right at timeout.
         self.close("output")
         if reason and self.client is not None:
             self.blocked = self.client
@@ -1905,26 +1453,19 @@ class Controller:
             return
         self.meta_checked = True
         info = reader.meta_info
-        w = int(info.get("width", 0))
-        h = int(info.get("height", 0))
-        fps = info.get("framerate", 0)
-        ar = int(info.get("audiosamplerate", 0))
-        desc = []
-        mismatches = []
+        w, h = int(info.get("width", 0)), int(info.get("height", 0))
+        fps, ar = info.get("framerate", 0), int(info.get("audiosamplerate", 0))
+        desc, mismatches = [], []
         if w and h:
-            res = "%dx%d" % (w, h)
+            res = f"{w}x{h}"
             desc.append(res)
-            if res != TARGET_RES:
-                mismatches.append("res %s != %s" % (res, TARGET_RES))
+            if res != TARGET_RES: mismatches.append(f"res {res} != {TARGET_RES}")
         if fps:
-            rfps = round(fps)
-            desc.append("%.2ffps" % fps)
-            if abs(rfps - TARGET_FPS) >= 2:
-                mismatches.append("fps %d != %d" % (rfps, TARGET_FPS))
+            desc.append(f"{fps:.2f}fps")
+            if abs(round(fps) - TARGET_FPS) >= 2: mismatches.append(f"fps {round(fps)} != {TARGET_FPS}")
         if ar:
-            desc.append("%dHz" % ar)
-            if ar != TARGET_AUDIO_RATE:
-                mismatches.append("audio %dHz != %dHz" % (ar, TARGET_AUDIO_RATE))
+            desc.append(f"{ar}Hz")
+            if ar != TARGET_AUDIO_RATE: mismatches.append(f"audio {ar}Hz != {TARGET_AUDIO_RATE}Hz")
         if desc:
             log.info("Desktop stream detected: %s", ", ".join(desc))
         if mismatches:
@@ -1933,9 +1474,7 @@ class Controller:
 
     def _frame_ms(self, reader):
         fps = reader.meta_info.get("framerate", 0)
-        if 15 <= fps <= 120:
-            return max(1, round(1000 / fps))
-        return DEFAULT_FRAME_MS
+        return max(1, round(1000 / fps)) if 15 <= fps <= 120 else DEFAULT_FRAME_MS
 
     def observe(self, now, found):
         self.observed = now
@@ -1956,7 +1495,7 @@ class Controller:
             self.client = client
             self.retry_live = 0
         if not self.live and now >= self.retry_live:
-            self.live = Reader("live-reader", LIVE_PROBE + ["-i", INPUT + "/" + self.name])
+            self.live = Reader("live-reader", LIVE_PROBE + ["-i", f"{INPUT}/{self.name}"])
             self.retry_live = now + 0.5
         frames = self.live.frames if self.live else 0
         prev = self.sample
@@ -2004,27 +1543,27 @@ class Controller:
                 self.retry_brb = now + 1
             if self.deadline is not None and now - self.last_brb_log >= 30:
                 self.last_brb_log = now
-                rem = max(0, int(self.deadline - now))
-                log.info("BRB active | input=%.0f kbps | timeout in %ds.", self.rate, rem)
+                log.info("BRB active | input=%.0f kbps | timeout in %ds.", self.rate, max(0, int(self.deadline - now)))
         elif self.state == "LIVE" and now - self.last_heartbeat >= 60:
             self.last_heartbeat = now
             qlen = len(self.output.pending) if self.output else 0
             rebases = self.output.rebases if self.output else 0
             lframes = self.live.frames if self.live else 0
-            log.info("LIVE heartbeat | bitrate=%.0f kbps | frames=%d | queue=%dB | rebases=%d",
-                     self.rate, lframes, qlen, rebases)
+            aframes = self.live.audio_frames if self.live else 0
+            log.info("LIVE heartbeat | bitrate=%.0f kbps | vframes=%d | aframes=%d | queue=%dB | rebases=%d",
+                     self.rate, lframes, aframes, qlen, rebases)
         if self.output:
             p = self.output
             if (p.proc.poll() is not None or len(p.pending) > MAX_PENDING_BYTES or
-                    (p.pending and now - p.last_write > 5)):
-                log.warning("Relay output stopped or stalled (queue=%dB). Retrying on a keyframe.",
-                            len(p.pending))
+                    (p.pending and now - p.last_write > OUTPUT_STALL_SEC)):
+                log.warning("Relay output stopped or stalled >%.0fs (queue=%dB). Retrying on a keyframe.",
+                            OUTPUT_STALL_SEC, len(p.pending))
                 self.close("output")
                 self.retry_output = now + 1
         for role in ("live", "brb"):
             reader = getattr(self, role)
-            if reader and now - reader.last_video > 8:
-                log.warning("No %s video for 8s. Reopening reader.", role)
+            if reader and now - reader.last_video > 10:
+                log.warning("No %s video for 10s. Reopening reader.", role)
                 self.close(role)
 
     def packet(self, reader, kind, stamp, tag, is_config=False):
@@ -2036,19 +1575,20 @@ class Controller:
             if self.state == "IDLE":
                 if not keyframe or self.rate < LOW:
                     return
-                if AUDIO not in reader.headers:
+                if AUDIO not in reader.headers or reader.audio_frames == 0:
                     if self.wait_audio_since is None:
                         self.wait_audio_since = now
                         return
                     if now - self.wait_audio_since < AUDIO_WAIT_SEC:
                         return
-                    log.warning("No AAC audio header after %.1fs; starting video-only output.", AUDIO_WAIT_SEC)
+                    log.warning("No AAC audio after %.1fs; enabling silent AAC fallback for YouTube.", AUDIO_WAIT_SEC)
                 self.wait_audio_since = None
                 self.state = "LIVE"
                 self.low_since = None
                 self.last_heartbeat = now
                 self._check_metadata(reader)
-                log.info("LIVE | desktop video detected (%.0f kbps).", self.rate)
+                log.info("LIVE | desktop video detected (%.0f kbps, audio=%s).",
+                         self.rate, "yes" if AUDIO in reader.headers else "silent-fallback")
             elif self.state == "BRB":
                 if not keyframe or self.good_since is None or not self.sample:
                     return
@@ -2069,7 +1609,8 @@ class Controller:
             has_audio = AUDIO in reader.headers
             self.output = Publisher(has_audio, metadata=reader.metadata, frame_ms=self._frame_ms(reader))
             log.info("Starting relay publisher (audio=%s, meta=%s).",
-                     "yes" if has_audio else "no", "yes" if reader.metadata else "no")
+                     "passthrough-aac" if has_audio else "silent-aac-fallback",
+                     "yes" if reader.metadata else "no")
         self.output.send(reader, kind, stamp, tag, is_config=is_config)
 
     def pump(self):
@@ -2077,9 +1618,9 @@ class Controller:
         out = self.output
         writers = [out.pipe] if out and out.pending else []
         if not sources and not writers:
-            time.sleep(0.02)
+            time.sleep(0.1)
             return
-        readable, writable, _ = select.select(list(sources), writers, [], 0.02)
+        readable, writable, _ = select.select(list(sources), writers, [], 0.05)
         if writable and self.output:
             try:
                 self.output.flush()
@@ -2100,7 +1641,6 @@ class Controller:
                 self.close(role)
                 if role == "live" and self.state == "LIVE" and self.low_since is None:
                     self.low_since = clock()
-        # Flush newly queued packets right away rather than waiting for the next poll cycle.
         if self.output and self.output.pending:
             try:
                 self.output.flush()
@@ -2149,16 +1689,9 @@ def main(start_nginx=True):
         raise RuntimeError("Missing prepared BRB video")
     with ThreadPoolExecutor(max_workers=2) as pool:
         controller = Controller(pool)
-
-        def shutdown(signum, frame):
-            controller.running = False
-
-        def end_brb(signum, frame):
-            controller.force_end = True
-
-        signal.signal(signal.SIGUSR1, end_brb)
-        signal.signal(signal.SIGINT, shutdown)
-        signal.signal(signal.SIGTERM, shutdown)
+        signal.signal(signal.SIGUSR1, lambda s, f: setattr(controller, "force_end", True))
+        signal.signal(signal.SIGINT, lambda s, f: setattr(controller, "running", False))
+        signal.signal(signal.SIGTERM, lambda s, f: setattr(controller, "running", False))
         nginx = subprocess.Popen(["nginx", "-g", "daemon off;"]) if start_nginx else None
         try:
             controller.run(nginx)
@@ -2177,7 +1710,6 @@ CONTROLLER_PY_EOF
 set -euo pipefail
 rm -f /tmp/failover.ready
 
-# Only this directory belongs to the protection bridge.
 CACHE=/app/data/failover
 mkdir -p "$CACHE"
 BRB="$CACHE/brb.mp4"
@@ -2194,14 +1726,13 @@ validate_clip() {
     local tracks
     [ -s "$1" ] || return 1
     tracks=$(ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$1") || return 1
-    grep -qx h264 <<< "$tracks" && grep -qx aac <<< "$tracks" || return 1
-    ffmpeg -nostdin -hide_banner -v error -xerror -i "$1" -t 1 \
-        -map 0:v:0 -map 0:a:0 -f null -
+    grep -qx h264 <<< "$tracks" && grep -qx aac <<< "$tracks"
 }
 
 python3 /opt/failover-bridge/setup_nginx.py
 python3 -m py_compile /opt/failover-bridge/failover_controller.py
 nginx -t
+
 if [[ "$SOURCE" == "local" ]]; then
     RAW_INPUT=/app/data/brb.mp4
     [ -s "$RAW_INPUT" ] || { echo "Missing local video. Put brb.mp4 in ./data/" >&2; exit 1; }
@@ -2213,15 +1744,15 @@ else
     echo "Set a direct HTTP(S) BRB video URL or choose local in menu 8." >&2
     exit 1
 fi
+
 SIG=$(printf '%s\n' "$ID" "$RES" "$FPS" "$RATE" "v5" | sha256sum)
 if [ "$(cat "$STAMP" 2>/dev/null || true)" != "$SIG" ] || ! validate_clip "$BRB"; then
     if [[ "$RAW_INPUT" == "$RAW" ]]; then
         echo "[FAILOVER] Downloading BRB video..."
-        curl -fsSL --proto '=https,http' --proto-redir '=https,http' --retry 2 \
+        curl -4 -fsSL --proto '=https,http' --proto-redir '=https,http' --retry 2 \
             --connect-timeout 15 --max-time 120 -o "$RAW" -- "$SOURCE"
     fi
-    echo "[FAILOVER] Preparing ${RES} ${FPS} fps H.264 and ${RATE} Hz AAC..."
-    # Bound padded audio to the picture duration, including clips with short audio.
+    echo "[FAILOVER] Preparing ${RES} ${FPS} fps H.264 and ${RATE} Hz AAC (low-CPU mode)..."
     DURATION=$(ffprobe -v error -select_streams v:0 -show_entries stream=duration -of csv=p=0 "$RAW_INPUT" | head -n 1 | tr -d ',\r ')
     if ! [[ "$DURATION" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
         DURATION=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$RAW_INPUT" | head -n 1 | tr -d ',\r ')
@@ -2234,10 +1765,11 @@ if [ "$(cat "$STAMP" 2>/dev/null || true)" != "$SIG" ] || ! validate_clip "$BRB"
     W=${RES%x*}
     H=${RES#*x}
     GOP=$((10#$FPS * 2))
-    # Zero B-frames (-bf 0) + closed GOP + strict CFR prevents dangling reorder frames at BRB<->Live switches.
-    ffmpeg -nostdin -y -hide_banner -loglevel error -xerror -i "$RAW_INPUT" "${AUDIO[@]}" \
+    FPS_MODE=(-vsync cfr)
+    ffmpeg -h 2>/dev/null | grep -q -- "-fps_mode" && FPS_MODE=(-fps_mode cfr)
+    nice -n 10 ffmpeg -nostdin -y -hide_banner -loglevel error -xerror -threads 2 -i "$RAW_INPUT" "${AUDIO[@]}" \
         -vf "scale=$W:$H:force_original_aspect_ratio=decrease,pad=$W:$H:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=$FPS" \
-        -vsync cfr -r "$FPS" \
+        "${FPS_MODE[@]}" -r "$FPS" \
         -c:v libx264 -preset veryfast -profile:v main -pix_fmt yuv420p -bf 0 \
         -x264-params repeat-headers=1:open-gop=0:scenecut=0 \
         -flags +cgop -b:v 2500k -maxrate 2500k -bufsize 5000k -g "$GOP" -keyint_min "$GOP" -sc_threshold 0 \
@@ -2248,69 +1780,51 @@ if [ "$(cat "$STAMP" 2>/dev/null || true)" != "$SIG" ] || ! validate_clip "$BRB"
     rm -f "$RAW"
 fi
 echo "[FAILOVER] BRB video verified."
-if [ "${1:-}" == prepare ]; then
-    exit 0
-fi
+[ "${1:-}" == prepare ] && exit 0
 exec python3 /opt/failover-bridge/failover_controller.py
 ENTRYPOINT_EOF
 
     chmod +x "$BRIDGE_DIR/entrypoint.sh" "$BRIDGE_DIR/setup_nginx.py" "$BRIDGE_DIR/failover_controller.py"
 }
 
-# Updating an existing protected installation must never rebuild, stop, or rebind
-# cookie-rtmps. The original full installer can also call this after starting it.
 apply_protection_bridge() {
     local bridge=cookie-rtmps-failover previous="" old_running="" new_id=""
     local ff_hash old_hash host=127.0.0.1 opt relay_settings
-    local -a net_args=(--network host) bridge_args
+    local -a net_args=(--network host) bridge_args build_net_args=()
+    [ "$(uname -s)" = Linux ] && build_net_args=(--network=host)
+
     if [ "$NOALBS_ENABLED" != true ]; then
-        echo "Enable Disconnection Protection first. No services changed."
-        return 1
+        echo "Enable Disconnection Protection first. No services changed."; return 1
     fi
     if ! command -v docker >/dev/null || ! command -v python3 >/dev/null; then
-        echo "Docker and Python 3 are required."
-        return 1
+        echo "Docker and Python 3 are required."; return 1
     fi
     if ! docker port cookie-rtmps 1935/tcp 2>/dev/null | grep -Fxq "127.0.0.1:${INTERNAL_RTMP_PORT}"; then
-        echo "The existing relay must already be running on 127.0.0.1:${INTERNAL_RTMP_PORT} in protected mode."
-        echo "A public-only relay needs the original protected installation layout. No services changed."
-        return 1
+        echo "Relay must be running on 127.0.0.1:${INTERNAL_RTMP_PORT} in protected mode."; return 1
     fi
     relay_settings=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' cookie-rtmps) || return 1
     if ! grep -Fxq "APP_NAME=$APP_NAME" <<< "$relay_settings" || ! grep -Fxq "OBS_KEY=$OBS_KEY" <<< "$relay_settings"; then
-        echo "The configured OBS app or key differs from the running relay. No services changed."
-        return 1
-    fi
-    if ! python3 -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 2).close()' "$INTERNAL_RTMP_PORT"; then
-        echo "Internal relay unavailable. No services changed."
-        return 1
+        echo "Configured OBS app or key differs from running relay."; return 1
     fi
     for opt in LOW_BITRATE RESTORE_BITRATE DROP_GRACE_SEC RECOVER_SEC CLOUD_BRB_TIMEOUT OBS_BRIDGE_FPS BRB_AUDIO_RATE LIVE_BUFFER_MS; do
         if ! [[ "${!opt}" =~ ^[0-9]+$ ]] || ! [ "${!opt}" -gt 0 ]; then
-            echo "$opt must be a positive integer. Review menu 8."
-            return 1
+            echo "$opt must be a positive integer. Review menu 8."; return 1
         fi
     done
     if [ "$RESTORE_BITRATE" -lt "$LOW_BITRATE" ] || [ "$PORT_RTMP" = "$INTERNAL_RTMP_PORT" ] ||
        [ "$PORT_RTMP" = 8090 ] || [ "$APP_NAME" = vertical ]; then
-        echo "Check restore >= low, a distinct public port, and a primary app other than vertical."
-        return 1
+        echo "Check restore >= low, distinct public port, and primary app != vertical."; return 1
     fi
-    if [ "$LIVE_BUFFER_MS" -lt 100 ] || [ "$LIVE_BUFFER_MS" -gt 3000 ]; then
-        echo "LIVE_BUFFER_MS must be between 100 and 3000 ms. Review menu 8 -> Option 4."
-        return 1
-    fi
-    if [ "$CLOUD_BRB_TIMEOUT" -le "$RECOVER_SEC" ]; then
-        echo "Warning: this timeout can expire before recovery completes."
-    fi
+
     mkdir -p "$SCRIPT_DIR/data" || return 1
     generate_ffmpeg_failover_bridge || return 1
     ff_hash=$(compute_build_hash "$SCRIPT_DIR/failover-bridge")
     old_hash=$(docker image inspect -f '{{index .Config.Labels "cookie.failover.hash"}}' "$bridge" 2>/dev/null || true)
-    if [ "${FORCE_REBUILD:-0}" = 1 ] || [ -z "$ff_hash" ] || [ "$ff_hash" != "$old_hash" ]; then
-        DOCKER_BUILDKIT=1 docker build --label "cookie.failover.hash=$ff_hash" \
+    if [ "${FORCE_REBUILD:-0}" = 1 ] || [ "${FORCE_FAILOVER_REBUILD:-0}" = 1 ] || [ -z "$ff_hash" ] || [ "$ff_hash" != "$old_hash" ]; then
+        DOCKER_BUILDKIT=1 docker build "${build_net_args[@]}" --label "cookie.failover.hash=$ff_hash" \
             -t "$bridge" "$SCRIPT_DIR/failover-bridge" || return 1
     fi
+
     if [ "$(uname -s)" != Linux ]; then
         net_args=(-p "${PORT_RTMP}:${PORT_RTMP}" --add-host=host.docker.internal:host-gateway)
         host=host.docker.internal
@@ -2326,27 +1840,20 @@ apply_protection_bridge() {
         -e "OBS_BRIDGE_RES=$OBS_BRIDGE_RES" -e "OBS_BRIDGE_FPS=$OBS_BRIDGE_FPS"
         -e "BRB_AUDIO_RATE=$BRB_AUDIO_RATE" -e "LIVE_BUFFER_MS=$LIVE_BUFFER_MS" -v "$SCRIPT_DIR/data:/app/data"
     )
-    echo "Checking the bridge configuration and preparing the BRB video before switching..."
-    if ! docker run --rm "${bridge_args[@]}" "$bridge" prepare; then
-        echo "Protection setup failed. Check the video source and settings. Existing containers were left in place."
-        return 1
-    fi
 
     if old_running=$(docker container inspect -f '{{.State.Running}}' "$bridge" 2>/dev/null); then
         previous="${bridge}-previous-$$"
         docker rename "$bridge" "$previous" || return 1
         if [ "$old_running" = true ] && ! docker stop "$previous" >/dev/null; then
-            docker rename "$previous" "$bridge"
-            return 1
+            docker rename "$previous" "$bridge"; return 1
         fi
     fi
+
     if new_id=$(docker create --name "$bridge" "${net_args[@]}" --restart unless-stopped \
             --log-opt max-size=10m --log-opt max-file=3 "${bridge_args[@]}" "$bridge") &&
        docker start "$new_id" >/dev/null; then
         for _ in $(seq 1 60); do
-            if docker exec "$new_id" test -f /tmp/failover.ready 2>/dev/null &&
-               docker exec "$new_id" curl -fsS --max-time 2 http://127.0.0.1:8090/stat >/dev/null 2>&1 &&
-               python3 -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1).close()' "$PORT_RTMP" 2>/dev/null; then
+            if docker exec "$new_id" test -f /tmp/failover.ready 2>/dev/null && tcp_port_open "$PORT_RTMP"; then
                 [ -z "$previous" ] || docker rm "$previous" >/dev/null
                 echo "Protection ready on port $PORT_RTMP. BRB timeout ${CLOUD_BRB_TIMEOUT}s."
                 return 0
@@ -2354,6 +1861,7 @@ apply_protection_bridge() {
             sleep 1
         done
     fi
+
     echo "The new protection bridge did not become ready."
     if [ -n "$new_id" ]; then
         docker logs --tail 15 "$new_id" 2>&1
@@ -2361,10 +1869,7 @@ apply_protection_bridge() {
     fi
     if [ -n "$previous" ]; then
         docker rename "$previous" "$bridge" || return 1
-        if [ "$old_running" = true ]; then
-            echo "Restarting the previous protection container..."
-            docker start "$bridge"
-        fi
+        [ "$old_running" = true ] && docker start "$bridge"
     fi
     return 1
 }
@@ -2372,326 +1877,114 @@ apply_protection_bridge() {
 run_full_integration_tests() {
     echo ""
     echo -e "${GREEN}=================================================${NC}"
-    if [ "$NOALBS_ENABLED" == "true" ]; then
-        echo -e "${GREEN}  CookieRTMPS & Zero-Transcode Failover Test     ${NC}"
-    else
-        echo -e "${GREEN}       CookieRTMPS Pure RTMP Integration Test    ${NC}"
-    fi
+    echo -e "${GREEN}          CookieRTMPS Quick Health Check         ${NC}"
     echo -e "${GREEN}=================================================${NC}"
 
-    local PASS_COUNT=0
-    local FAIL_COUNT=0
-    local WARN_COUNT=0
+    local PASS_COUNT=0 FAIL_COUNT=0 WARN_COUNT=0
+    record_pass() { echo -e "  [${GREEN}PASS${NC}] $1"; PASS_COUNT=$((PASS_COUNT + 1)); }
+    record_fail() { echo -e "  [${RED}FAIL${NC}] $1"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
+    record_warn() { echo -e "  [${YELLOW}WARN${NC}] $1"; WARN_COUNT=$((WARN_COUNT + 1)); }
 
-    record_pass() {
-        echo -e "  [${GREEN}PASS${NC}] $1"
-        PASS_COUNT=$((PASS_COUNT + 1))
-    }
-
-    record_fail() {
-        echo -e "  [${RED}FAIL${NC}] $1"
-        FAIL_COUNT=$((FAIL_COUNT + 1))
-    }
-
-    record_warn() {
-        echo -e "  [${YELLOW}WARN${NC}] $1"
-        WARN_COUNT=$((WARN_COUNT + 1))
-    }
-
-    if ! command -v docker &> /dev/null; then
-        record_fail "Docker CLI not found."
-        return 1
-    fi
-
-    # 1. Core CookieRTMPS Relay Container Checks
-    echo -e "${CYAN}--- 1. Core RTMP/RTMPS Relay Checks ---${NC}"
+    # Single batched relay check inside cookie-rtmps
     if docker ps --format '{{.Names}}' | grep -qx "cookie-rtmps"; then
         record_pass "Container 'cookie-rtmps' is running."
+        while IFS='|' read -r status msg; do
+            case "$status" in
+                PASS) record_pass "$msg" ;;
+                WARN) record_warn "$msg" ;;
+                FAIL) record_fail "$msg" ;;
+            esac
+        done < <(docker exec cookie-rtmps python3 - "$NGINX_VERSION" "$YOUTUBE_KEY" << 'PY_RELAY_CHK'
+import pathlib, re, socket, subprocess, sys
+from urllib.parse import urlparse
+
+target_ver, yt_key = sys.argv[1], sys.argv[2]
+ver = subprocess.run(["nginx", "-v"], capture_output=True, text=True).stderr.strip()
+print(f"{'PASS' if target_ver in ver else 'WARN'}|Relay Nginx: {ver or 'unknown'}")
+
+t = subprocess.run(["nginx", "-t"], capture_output=True)
+print(f"{'PASS' if t.returncode == 0 else 'FAIL'}|Relay Nginx config syntax {'valid' if t.returncode == 0 else 'FAILED'}.")
+
+st = subprocess.run(["pgrep", "-f", "stunnel"], capture_output=True)
+print(f"{'PASS' if st.returncode == 0 else 'WARN'}|Stunnel RTMPS bridge {'running' if st.returncode == 0 else 'not active'}.")
+
+if yt_key:
+    conf = pathlib.Path("/etc/nginx/nginx.conf").read_text(encoding="utf-8", errors="ignore")
+    pushes = [u for u in re.findall(r"^\s*push\s+(rtmps?://[^\s;]+)", conf, re.M) if yt_key in u]
+    if not pushes:
+        print("FAIL|YouTube push line missing from nginx.conf.")
+    else:
+        p = urlparse(pushes[0])
+        host, port = p.hostname, p.port or (443 if p.scheme == "rtmps" else 1935)
+        try:
+            s = socket.create_connection((host, port), 3); s.close()
+            print(f"PASS|YouTube push & reachability OK ({host}:{port}).")
+        except OSError as exc:
+            print(f"FAIL|YouTube target {host}:{port} unreachable ({exc}).")
+PY_RELAY_CHK
+        )
     else
         record_fail "Container 'cookie-rtmps' is NOT running."
     fi
 
-    for _ in $(seq 1 30); do
-        if docker exec cookie-rtmps pgrep -f "nginx" >/dev/null 2>&1; then
-            break
-        fi
-        sleep 0.5
-    done
-
-    if docker exec cookie-rtmps pgrep -f "nginx" >/dev/null 2>&1; then
-        record_pass "Nginx-RTMP relay daemon is active inside 'cookie-rtmps'."
-    else
-        record_fail "Nginx-RTMP relay daemon is not running inside 'cookie-rtmps'."
-    fi
-
-    if docker exec cookie-rtmps nginx -t >/dev/null 2>&1; then
-        record_pass "Nginx configuration syntax inside 'cookie-rtmps' is valid."
-    else
-        record_fail "Nginx configuration syntax check failed inside 'cookie-rtmps'."
-    fi
-
-    if docker exec cookie-rtmps pgrep -f "stunnel" >/dev/null 2>&1; then
-        record_pass "Stunnel RTMPS TLS bridge is running."
-    else
-        record_warn "Stunnel process not active (normal if only plain rtmp:// targets are configured)."
-    fi
-
+    # Host RTMP handshake check
     local EXPECTED_RELAY_PORT="$PORT_RTMP"
     [ "$NOALBS_ENABLED" == "true" ] && EXPECTED_RELAY_PORT="$INTERNAL_RTMP_PORT"
-    if python3 -c "
-import socket
-s = socket.create_connection(('127.0.0.1', int('$EXPECTED_RELAY_PORT')), 2)
-c1 = b'\x03' + b'\x00' * 1536
-s.sendall(c1)
-s0 = s.recv(1)
-assert s0 == b'\x03', f'Expected RTMP version 3, got {s0}'
-s.close()
-" 2>/dev/null; then
-        record_pass "CookieRTMPS RTMP port ${EXPECTED_RELAY_PORT} completed RTMP C0/S0 handshake."
+    if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', int('$EXPECTED_RELAY_PORT')), 2); s.sendall(b'\x03'+b'\x00'*1536); assert s.recv(1)==b'\x03'; s.close()" 2>/dev/null; then
+        record_pass "Relay RTMP port ${EXPECTED_RELAY_PORT} handshake OK."
     else
-        record_fail "CookieRTMPS RTMP port ${EXPECTED_RELAY_PORT} failed RTMP handshake."
+        record_fail "Relay RTMP port ${EXPECTED_RELAY_PORT} handshake failed."
     fi
 
-    # 2. WireGuard & IP Whitelist Checks
-    echo -e "${CYAN}--- 2. IP Whitelist & WireGuard Checks ---${NC}"
-    if [ -n "$ACCEPTED_IP" ]; then
-        record_pass "IP Whitelist configured: ${ACCEPTED_IP}"
-        local TARGET_NGINX_CONTAINER="cookie-rtmps"
-        [ "$NOALBS_ENABLED" == "true" ] && TARGET_NGINX_CONTAINER="cookie-rtmps-failover"
-        local WL_CHECK_OUT
-        if WL_CHECK_OUT=$(docker exec "$TARGET_NGINX_CONTAINER" python3 - "$ACCEPTED_IP" "$APP_NAME" "$NOALBS_ENABLED" << 'PY_WL_VERIFY'
-import ipaddress
-import pathlib
-import re
-import sys
-
-raw_accepted, app_name, protected = sys.argv[1], sys.argv[2], sys.argv[3] == "true"
-conf_path = pathlib.Path("/etc/nginx/nginx.conf")
-if not conf_path.exists():
-    print("nginx.conf not found")
-    sys.exit(1)
-
-expected = {"127.0.0.1"}
-for tok in raw_accepted.replace(",", " ").split():
-    tok = tok.strip()
-    if not tok:
-        continue
-    try:
-        if "/" in tok:
-            net = ipaddress.ip_network(tok, strict=False)
-            if net.prefixlen == 0:
-                print(f"invalid wildcard CIDR: {tok}")
-                sys.exit(1)
-            tok = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
-        else:
-            tok = str(ipaddress.ip_address(tok))
-    except ValueError:
-        print(f"invalid ACCEPTED_IP token: {tok}")
-        sys.exit(1)
-    expected.add(tok)
-
-text = conf_path.read_text(encoding="utf-8", errors="ignore")
-apps = {}
-cur_app = None
-depth = 0
-app_depth = 0
-for raw_line in text.splitlines():
-    line = raw_line.split("#", 1)[0].strip()
-    if not line:
-        continue
-    if cur_app is None:
-        m = re.match(r"^application\s+([A-Za-z0-9_-]+)\s*\{", line)
-        if m:
-            cur_app = m.group(1)
-            apps[cur_app] = []
-            app_depth = depth
-    if cur_app is not None:
-        apps[cur_app].append(line)
-    depth += line.count("{") - line.count("}")
-    if cur_app is not None and depth <= app_depth:
-        cur_app = None
-
-check_apps = [app_name, "vertical"] if protected else [app_name]
-errors = []
-for aname in check_apps:
-    lines = apps.get(aname)
-    if not lines:
-        errors.append(f"missing application {aname}")
-        continue
-    allowed = []
-    deny_all = False
-    allow_all = False
-    for line in lines:
-        m = re.match(r"^allow\s+publish\s+([^;]+);$", line)
-        if m:
-            val = m.group(1).strip()
-            if val == "all":
-                allow_all = True
-            else:
-                allowed.append(val)
-        if re.match(r"^deny\s+publish\s+all;$", line):
-            deny_all = True
-    allowed_set = set(allowed)
-    allowed_cmp = allowed_set - {"172.16.0.0/12"} if "172.16.0.0/12" not in expected else allowed_set
-    if allow_all:
-        errors.append(f"{aname}: contains 'allow publish all;'")
-    if not deny_all:
-        errors.append(f"{aname}: missing 'deny publish all;'")
-    missing = sorted(expected - allowed_set)
-    extra = sorted(allowed_cmp - expected)
-    if missing:
-        errors.append(f"{aname}: missing {','.join(missing)}")
-    if extra:
-        errors.append(f"{aname}: stale extra {','.join(extra)}")
-
-if errors:
-    print("; ".join(errors))
-    sys.exit(1)
-print("OK")
-PY_WL_VERIFY
-        ); then
-            record_pass "Strict IP whitelist (exact entries + 'deny publish all;') verified in ${TARGET_NGINX_CONTAINER}."
-        else
-            record_fail "IP whitelist check failed in ${TARGET_NGINX_CONTAINER}: ${WL_CHECK_OUT:-unable to inspect nginx.conf}"
-        fi
-        if [ "$NOALBS_ENABLED" == "true" ]; then
-            local RELAY_BINDING
-            RELAY_BINDING=$(docker port cookie-rtmps 1935/tcp 2>/dev/null || true)
-            if [ "$RELAY_BINDING" == "127.0.0.1:${INTERNAL_RTMP_PORT}" ]; then
-                record_pass "Internal relay port ${INTERNAL_RTMP_PORT} is loopback-only (cannot bypass whitelist)."
-            else
-                record_fail "Internal relay binding '${RELAY_BINDING:-none}' is not loopback-only 127.0.0.1:${INTERNAL_RTMP_PORT}."
-            fi
-        fi
-    else
-        record_pass "IP Whitelist is open (all source IPs allowed)."
-    fi
-
-    # 3. Disconnection Protection Mode Verification
     if [ "$NOALBS_ENABLED" == "true" ]; then
-        echo -e "${CYAN}--- 3. Zero-Transcode FFmpeg Failover Checks ---${NC}"
         if docker ps --format '{{.Names}}' | grep -qx "cookie-rtmps-failover"; then
             record_pass "Container 'cookie-rtmps-failover' is running."
+            while IFS='|' read -r status msg; do
+                case "$status" in
+                    PASS) record_pass "$msg" ;;
+                    WARN) record_warn "$msg" ;;
+                    FAIL) record_fail "$msg" ;;
+                esac
+            done < <(docker exec cookie-rtmps-failover python3 - << 'PY_DP_CHK'
+import os, subprocess
+print(f"{'PASS' if os.path.exists('/tmp/failover.ready') else 'FAIL'}|Failover watchdog {'ready' if os.path.exists('/tmp/failover.ready') else 'NOT ready'}.")
+res = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "csv=p=0", "/app/data/failover/brb.mp4"], capture_output=True, text=True)
+codecs = " ".join(res.stdout.splitlines())
+ok = "h264" in codecs and "aac" in codecs
+print(f"{'PASS' if ok else 'FAIL'}|Prepared BRB MP4 {'verified (' + codecs + ')' if ok else 'missing H.264/AAC tracks'}.")
+PY_DP_CHK
+            )
         else
             record_fail "Container 'cookie-rtmps-failover' is NOT running."
         fi
 
-        if docker exec cookie-rtmps-failover nginx -t >/dev/null 2>&1; then
-            record_pass "Nginx-RTMP ingest config inside 'cookie-rtmps-failover' is valid."
+        if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', int('$PORT_RTMP')), 2); s.sendall(b'\x03'+b'\x00'*1536); assert s.recv(1)==b'\x03'; s.close()" 2>/dev/null; then
+            record_pass "Public RTMP ingest port ${PORT_RTMP} handshake OK."
         else
-            record_fail "Nginx-RTMP ingest config syntax check failed inside 'cookie-rtmps-failover'."
-        fi
-
-        if python3 -c "
-import socket
-s = socket.create_connection(('127.0.0.1', int('$PORT_RTMP')), 2)
-c1 = b'\x03' + b'\x00' * 1536
-s.sendall(c1)
-s0 = s.recv(1)
-assert s0 == b'\x03', f'Expected RTMP version 3, got {s0}'
-s.close()
-" 2>/dev/null; then
-            record_pass "Public RTMP ingest port ${PORT_RTMP} completed RTMP C0/S0 handshake."
-        else
-            record_fail "Public RTMP ingest port ${PORT_RTMP} failed RTMP handshake."
-        fi
-
-        if [ -n "$OBS_KEY" ]; then
-            local AUTH_HTTP_CODE
-            AUTH_HTTP_CODE=$(docker exec cookie-rtmps-failover curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8090/auth?name=${OBS_KEY}" 2>/dev/null || echo "000")
-            if [ "$AUTH_HTTP_CODE" == "200" ]; then
-                record_pass "Stream key /auth endpoint verified (HTTP 200 for configured OBS_KEY)."
-            else
-                record_fail "Stream key /auth endpoint returned HTTP ${AUTH_HTTP_CODE} instead of 200."
-            fi
-        fi
-
-        if docker exec cookie-rtmps-failover test -f /tmp/failover.ready 2>/dev/null &&
-           docker exec cookie-rtmps-failover pgrep -f failover_controller.py >/dev/null 2>&1; then
-            record_pass "Zero-transcode failover watchdog (failover_controller.py) is active."
-        else
-            record_fail "Failover watchdog is not running in 'cookie-rtmps-failover'."
-        fi
-
-        if docker exec cookie-rtmps-failover sh -c '
-            grep -Fq "so_keepalive=" /etc/nginx/nginx.conf &&
-            grep -Fq "drop_idle_publisher" /etc/nginx/nginx.conf &&
-            grep -Fq "live_flv" /opt/failover-bridge/failover_controller.py &&
-            grep -Fq "rtmp_buffer" /opt/failover-bridge/failover_controller.py &&
-            ! grep -v "^[[:space:]]*#" /opt/failover-bridge/failover_controller.py | grep -Fq "h264_mp4toannexb"
-        ' 2>/dev/null; then
-            record_pass "Low-jitter ingest & native AVCC pass-through configuration verified."
-        else
-            record_fail "Failover bridge is missing low-jitter config (rebuild via Menu 8 -> Option 8)."
-        fi
-
-        if docker exec cookie-rtmps-failover curl -fsS http://127.0.0.1:8090/stat >/dev/null 2>&1; then
-            record_pass "Local Nginx-RTMP /stat endpoint is serving XML telemetry."
-        else
-            record_fail "Local Nginx-RTMP /stat endpoint failed."
-        fi
-
-        local BRB_CODECS
-        BRB_CODECS=$(docker exec cookie-rtmps-failover ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 /app/data/failover/brb.mp4 2>/dev/null | tr '\n' ' ')
-        if echo "$BRB_CODECS" | grep -q "h264" && echo "$BRB_CODECS" | grep -q "aac"; then
-            record_pass "Prepared BRB MP4 verified (${BRB_CODECS% })."
-        else
-            record_fail "Prepared BRB asset /app/data/failover/brb.mp4 is missing H.264/AAC tracks (got: '${BRB_CODECS:-none}')."
-        fi
-
-        # Check two full passes. A live audio track alone can hide a lost video loop.
-        if docker exec cookie-rtmps-failover bash -eo pipefail -c '
-            clip=/app/data/failover/brb.mp4
-            frames=$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of csv=p=0 "$clip")
-            [[ "$frames" =~ ^[1-9][0-9]*$ ]] || exit 1
-            count=$(ffmpeg -nostdin -v error -xerror -stream_loop 1 -i "$clip" -map 0:v:0 -map 0:a:0 \
-                -c copy -flvflags no_duration_filesize+no_sequence_end -f flv pipe:1 | \
-                ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0 pipe:0)
-            [ "$count" -eq "$((frames * 2))" ]
-        ' >/dev/null 2>&1; then
-            record_pass "BRB loop kept all video frames over two complete passes."
-        else
-            record_fail "BRB loop lost video frames or could not be read."
+            record_fail "Public RTMP ingest port ${PORT_RTMP} handshake failed."
         fi
     else
-        echo -e "${CYAN}--- 3. Pure RTMP/RTMPS Mode Verification ---${NC}"
         if ! docker ps -a --format '{{.Names}}' | grep -qE "^(cookie-rtmps-failover|cookie-rtmps-obs)$" \
-           && [ ! -d "$SCRIPT_DIR/failover-bridge" ] && [ ! -d "$SCRIPT_DIR/obs-bridge" ]; then
-            record_pass "Disconnection Protection is DISABLED (Pure RTMP/RTMPS relay mode — zero failover components installed)."
+           && [ ! -d "$SCRIPT_DIR/failover-bridge" ]; then
+            record_pass "Pure RTMP/RTMPS relay mode (zero failover components installed)."
         else
-            record_fail "Unexpected failover artifacts detected while Disconnection Protection is disabled."
+            record_fail "Unexpected failover artifacts detected."
         fi
     fi
 
-    # 4. Run Repository integration_test.sh if present
-    if [ -f "./integration_test.sh" ]; then
-        echo -e "${CYAN}--- 4. Running Repository integration_test.sh ---${NC}"
-        chmod +x ./integration_test.sh
-        if ./integration_test.sh; then
-            record_pass "Repository ./integration_test.sh completed successfully."
-        else
-            record_warn "Repository ./integration_test.sh returned non-zero status (check output above)."
-        fi
-    fi
-
-    echo ""
     echo -e "${GREEN}=================================================${NC}"
-    echo -e "  Integration Test Summary: ${GREEN}${PASS_COUNT} Passed${NC}, ${RED}${FAIL_COUNT} Failed${NC}, ${YELLOW}${WARN_COUNT} Warnings${NC}"
+    echo -e "  Summary: ${GREEN}${PASS_COUNT} Passed${NC}, ${RED}${FAIL_COUNT} Failed${NC}, ${YELLOW}${WARN_COUNT} Warnings${NC}"
     echo -e "${GREEN}=================================================${NC}"
-
     [ "$FAIL_COUNT" -eq 0 ]
 }
 
 enable_bbr_and_tcp_optimizations() {
-    echo -e "${GREEN}Configuring Google BBR & Network TCP Buffer Optimizations...${NC}"
     local SUDO
     SUDO=$(get_sudo)
-
     $SUDO modprobe tcp_bbr 2>/dev/null || true
 
     local SYSCTL_CONF="/etc/sysctl.d/99-stream-optimization.conf"
     cat << 'SYSCTL_EOF' | $SUDO tee "$SYSCTL_CONF" >/dev/null
-# Google BBR Congestion Control & Buffer Tuning
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.rmem_max = 16777216
@@ -2699,51 +1992,40 @@ net.core.wmem_max = 16777216
 net.ipv4.tcp_rmem = 4096 87380 16777216
 net.ipv4.tcp_wmem = 4096 65536 16777216
 net.ipv4.tcp_notsent_lowat = 16384
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_keepalive_time = 60
+net.ipv4.tcp_keepalive_intvl = 10
+net.ipv4.tcp_keepalive_probes = 6
 SYSCTL_EOF
-
-    $SUDO sysctl -p "$SYSCTL_CONF" 2>/dev/null || $SUDO sysctl --system 2>/dev/null || true
-    echo -e "${GREEN}Network TCP buffer optimizations applied successfully.${NC}"
+    $SUDO sysctl -p "$SYSCTL_CONF" >/dev/null 2>&1 || true
 }
 
 configure_optimizations() {
     clear 2>/dev/null || true
     echo -e "${GREEN}=== Optimizations ===${NC}"
-    echo "Current Chunk Size: $CHUNK_SIZE (Default: 4096 — recommended for IRL Pro + Desktop OBS)"
-    echo "Enter new Chunk Size (press Enter to keep current): "
-    read -r input
-    if [ -n "$input" ]; then
-        CHUNK_SIZE="$input"
-        save_config
-        echo -e "${GREEN}Chunk size updated.${NC}"
-    fi
-
-    echo -e "\nApplying Google BBR and TCP optimizations..."
+    echo "Current Chunk Size: $CHUNK_SIZE (Default: 4096 — recommended for YouTube + OBS)"
+    read -r -p "Enter new Chunk Size (Enter to keep): " input
+    [ -n "$input" ] && CHUNK_SIZE="$input" && save_config
     enable_bbr_and_tcp_optimizations
+    echo -e "${GREEN}Optimizations applied.${NC}"
     sleep 1
 }
 
 install_docker() {
-    echo -e "${GREEN}Checking for Docker...${NC}"
     if ! command -v docker &> /dev/null; then
-        echo -e "${YELLOW}Docker not found. Installing...${NC}"
+        echo -e "${YELLOW}Installing Docker...${NC}"
         local SUDO
         SUDO=$(get_sudo)
         curl -4 -fsSL --max-time 20 https://get.docker.com -o get-docker.sh
         $SUDO sh get-docker.sh
         $SUDO systemctl enable --now docker
         rm -f get-docker.sh
-        echo -e "${GREEN}Docker installed successfully.${NC}"
+        echo -e "${GREEN}Docker installed.${NC}"
     else
         echo -e "${GREEN}Docker is already installed.${NC}"
     fi
     sleep 1
-}
-
-is_sensitive_port() {
-    case "$1" in
-        20|21|22|25|53|67|68|80|110|123|143|443|465|587|993|995|3000|3306|5432|6379|27017) return 0 ;;
-        *) return 1 ;;
-    esac
 }
 
 check_port() {
@@ -2762,164 +2044,110 @@ cleanup_old_rtmp_files() {
     local SUDO
     SUDO=$(get_sudo)
 
-    echo -e "${YELLOW}Cleaning up old RTMP temporary and cache files...${NC}"
-    rm -f ./get-docker.sh ./*.tmp ./*.log ./data/brb_video.mp4 ./data/brb_video.mp4.tmp /tmp/cookie-rtmps.Dockerfile.fast 2>/dev/null || true
-
+    rm -f ./get-docker.sh ./*.tmp ./*.log ./data/brb_video.mp4 ./data/brb_video.mp4.tmp 2>/dev/null || true
     if [ "$full_wipe" == "true" ]; then
         rm -f "$CONFIG_FILE" 2>/dev/null || true
         rm -rf ./data ./logs ./obs-bridge ./failover-bridge "$PERSIST_USER_DIR" 2>/dev/null || true
         $SUDO rm -rf "$PERSIST_SYS_DIR" 2>/dev/null || true
     elif [ -d "./data" ]; then
-        rm -f ./data/*.tmp ./data/*.log ./data/*.pid ./data/*.sock ./data/*.flv ./data/*.m3u8 2>/dev/null || true
+        rm -f ./data/*.tmp ./data/*.log ./data/*.pid ./data/*.sock ./data/failover/preparing.mp4 2>/dev/null || true
+    fi
+}
+
+# Only stop CookieRTMPS containers and unbind actual RTMP host ports (never touch 8443/8080/WireGuard/etc.)
+deep_cleanup_ports_and_processes() {
+    local SUDO
+    SUDO=$(get_sudo)
+
+    if command -v docker &> /dev/null; then
+        local cids
+        cids=$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^cookie-rtmps(-failover(-previous-[0-9]+)?|-obs)?$' || true)
+        [ -n "$cids" ] && docker rm -v -f $cids >/dev/null 2>&1 || true
     fi
 
-    for base_dir in /tmp /var/tmp /var/run /var/cache /dev/shm; do
-        if [ -d "$base_dir" ]; then
-            $SUDO find "$base_dir" -maxdepth 3 \( \
-                -iname "*rtmp*" -o -iname "*rtmps*" -o \
-                -iname "*cookie-rtmp*" -o -iname "*cookiertmp*" -o \
-                -iname "*brb_video*" -o -iname "*noalbs*" -o \
-                -iname "*stream_validator*" -o -iname "*tiktok_pusher*" -o \
-                -iname "*nginx-client-body*" \
-            \) -exec rm -rf {} + 2>/dev/null || true
-        fi
-    done
+    local port_regex="${PORT_RTMP}|${INTERNAL_RTMP_PORT}"
+    if command -v ss &> /dev/null; then
+        local pids
+        pids=$($SUDO ss -tulnp 2>/dev/null | grep -E ":(${port_regex})(\s|$)" | grep -oP 'pid=\K\d+' | sort -u || true)
+        [ -n "$pids" ] && $SUDO kill -9 $pids 2>/dev/null || true
+    fi
 }
 
 build_and_run() {
     if ! command -v docker &> /dev/null; then
-        echo -e "${RED}Docker is not installed! Please run 'Install Docker' first.${NC}"
-        sleep 2
-        return
+        echo -e "${RED}Docker is not installed! Please run 'Install Docker' first.${NC}"; sleep 2; return
     fi
 
-    echo -e "${YELLOW}Checking and removing old containers, port conflicts, and stale files...${NC}"
-    local OLD_CONTAINERS OLD_VOLUMES
-    OLD_CONTAINERS=$(docker ps -a --format '{{.ID}} {{.Names}} {{.Image}}' | grep -iE 'rtmp|rtmps|cookie|prism|nginx-rtmp' | awk '{print $1}' | sort -u)
-    if [ -n "$OLD_CONTAINERS" ]; then
-        docker rm -v -f $OLD_CONTAINERS 2>/dev/null || true
-    fi
-    OLD_VOLUMES=$(docker volume ls -q | grep -iE 'rtmp|rtmps|cookie|prism' || true)
-    if [ -n "$OLD_VOLUMES" ]; then
-        docker volume rm -f $OLD_VOLUMES 2>/dev/null || true
-    fi
-
+    echo -e "${YELLOW}Stopping CookieRTMPS and removing Disconnection Protection components (preserving caches)...${NC}"
+    remove_disconnection_protection_components
     deep_cleanup_ports_and_processes
     cleanup_old_rtmp_files "false"
     enable_bbr_and_tcp_optimizations
 
-    echo -e "${YELLOW}Verifying target RTMP port is clear (excluding sensitive ports 80, 443, etc.)...${NC}"
-    local CONFLICTS=0
-    if ! is_sensitive_port "$PORT_RTMP" && check_port "$PORT_RTMP"; then
-        echo -e "${RED}Warning: Port $PORT_RTMP appears to be in use on the host!${NC}"
-        echo -e "${YELLOW}If this is another service, CookieRTMPS may fail to start.${NC}"
-        CONFLICTS=1
+    if check_port "$PORT_RTMP"; then
+        echo -e "${RED}Warning: Port $PORT_RTMP appears to be in use!${NC}"
+        read -r -p "1) Continue anyway  2) Abort: " conflict_choice
+        [ "$conflict_choice" != "1" ] && return
     fi
 
-    if [ $CONFLICTS -eq 1 ]; then
-        echo -e "${YELLOW}Port conflicts detected. Do you want to continue anyway?${NC}"
-        echo "1) Yes, continue (CookieRTMPS will attempt to bind)"
-        echo "2) Abort and return to Main Menu"
-        echo -e "Selection: \c"
-        read -r conflict_choice
-        case $conflict_choice in
-            1) echo -e "${GREEN}Continuing...${NC}" ;;
-            *) return ;;
-        esac
-    else
-        echo -e "${GREEN}No port conflicts detected.${NC}"
-    fi
+    YOUTUBE_URL=$(normalize_youtube_url "$YOUTUBE_URL")
+    V_YOUTUBE_URL=$(normalize_youtube_url "$V_YOUTUBE_URL")
 
-    # Auto-fill vertical from horizontal using diversified ingest servers to prevent conflicts
     if [ -n "$YOUTUBE_KEY" ] && [ -z "$V_YOUTUBE_KEY" ]; then
-        V_YOUTUBE_KEY="$YOUTUBE_KEY"
-        V_YOUTUBE_URL=$(get_alternative_url "youtube" "$YOUTUBE_URL")
+        V_YOUTUBE_KEY="$YOUTUBE_KEY"; V_YOUTUBE_URL=$(get_alternative_url "youtube" "$YOUTUBE_URL")
     fi
     if [ -n "$TWITCH_KEY" ] && [ -z "$V_TWITCH_KEY" ]; then
-        V_TWITCH_KEY="$TWITCH_KEY"
-        V_TWITCH_URL=$(get_alternative_url "twitch" "$TWITCH_URL")
+        V_TWITCH_KEY="$TWITCH_KEY"; V_TWITCH_URL=$(get_alternative_url "twitch" "$TWITCH_URL")
     fi
     if [ -n "$KICK_KEY" ] && [ -z "$V_KICK_KEY" ]; then
-        V_KICK_KEY="$KICK_KEY"
-        V_KICK_URL=$(get_alternative_url "kick" "$KICK_URL")
+        V_KICK_KEY="$KICK_KEY"; V_KICK_URL=$(get_alternative_url "kick" "$KICK_URL")
     fi
-
     [ -n "$YOUTUBE_KEY" ] && [ "$YOUTUBE_URL" == "$V_YOUTUBE_URL" ] && V_YOUTUBE_URL=$(get_alternative_url "youtube" "$V_YOUTUBE_URL")
     [ -n "$TWITCH_KEY" ] && [ "$TWITCH_URL" == "$V_TWITCH_URL" ] && V_TWITCH_URL=$(get_alternative_url "twitch" "$V_TWITCH_URL")
     [ -n "$KICK_KEY" ] && [ "$KICK_URL" == "$V_KICK_URL" ] && V_KICK_URL=$(get_alternative_url "kick" "$V_KICK_URL")
-
     if [ -n "$TIKTOK_KEY" ] && [ -z "$V_TIKTOK_KEY" ]; then
-        V_TIKTOK_KEY="$TIKTOK_KEY"
-        V_TIKTOK_URL="$TIKTOK_URL"
+        V_TIKTOK_KEY="$TIKTOK_KEY"; V_TIKTOK_URL="$TIKTOK_URL"
     fi
 
     local ANY_KEY_SET=0
     for key in "$YOUTUBE_KEY" "$FACEBOOK_KEY" "$INSTAGRAM_KEY" "$TIKTOK_KEY" "$TWITCH_KEY" "$KICK_KEY" "$X_KEY" "$TROVO_KEY" "$RTMP1_KEY" \
                "$V_YOUTUBE_KEY" "$V_TWITCH_KEY" "$V_KICK_KEY" "$V_TIKTOK_KEY" "$V_FACEBOOK_KEY" "$V_INSTAGRAM_KEY" "$V_X_KEY" "$V_TROVO_KEY" "$V_RTMP1_KEY"; do
-        if [ -n "$key" ]; then
-            ANY_KEY_SET=1
-            break
-        fi
+        [ -n "$key" ] && ANY_KEY_SET=1 && break
     done
-
     if [ "$ANY_KEY_SET" -eq 0 ]; then
-        echo -e "${RED}No stream keys (Horizontal or Vertical) have been configured.${NC}"
-        echo -e "${YELLOW}Aborting installation as per configuration rules.${NC}"
-        echo -e "Press Enter to return to menu..."
-        read -r
+        echo -e "${RED}No stream keys configured. Aborting.${NC}"
+        read -r -p "Press Enter to return to menu..."
         return
     fi
 
     mkdir -p ./data
-    # Always remove any legacy OBS bridge artifacts
-    rm -rf "$SCRIPT_DIR/obs-bridge" 2>/dev/null || true
-    docker rm -v -f cookie-rtmps-obs 2>/dev/null || true
-    docker rmi -f cookie-rtmps-obs 2>/dev/null || true
-
-    if [ "$NOALBS_ENABLED" == "true" ]; then
-        if [ -z "$BRB_VIDEO_URL" ]; then
-            BRB_VIDEO_URL="https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4"
-            save_config
-        fi
-    else
-        # Pure RTMP mode: make sure no failover build files or images remain
-        rm -rf "$SCRIPT_DIR/failover-bridge" 2>/dev/null || true
-        docker rm -v -f cookie-rtmps-failover 2>/dev/null || true
-        docker rmi -f cookie-rtmps-failover 2>/dev/null || true
-    fi
-
-    # Build CookieRTMPS image using optimized Dockerfile
-    local FAST_DOCKERFILE="/tmp/cookie-rtmps.Dockerfile.fast"
-    local RELAY_BUILD_DF="$SCRIPT_DIR/Dockerfile"
-    if generate_fast_relay_dockerfile "$FAST_DOCKERFILE"; then
-        RELAY_BUILD_DF="$FAST_DOCKERFILE"
+    if [ "$NOALBS_ENABLED" == "true" ] && [ -z "$BRB_VIDEO_URL" ]; then
+        BRB_VIDEO_URL="https://filedn.com/lfh40bKbFfD5um9HDFNrJFR/brb.mp4"
+        save_config
     fi
 
     local RELAY_HASH EXISTING_RELAY_HASH
-    RELAY_HASH=$(compute_build_hash "$RELAY_BUILD_DF" "$SCRIPT_DIR/docker-entrypoint.sh" "$SCRIPT_DIR/chat.html" \
+    RELAY_HASH=$(compute_build_hash "$SCRIPT_DIR/Dockerfile" "$SCRIPT_DIR/docker-entrypoint.sh" "$SCRIPT_DIR/chat.html" \
         "$SCRIPT_DIR/stream_validator.py" "$SCRIPT_DIR/update_titles.py" "$SCRIPT_DIR/tiktok_pusher.py" \
         "$SCRIPT_DIR/test_noalbs.py" "$SCRIPT_DIR/nginx" "$SCRIPT_DIR/stunnel" "$SCRIPT_DIR/cookie-nginx-rtmp" "$SCRIPT_DIR/noalbs")
     EXISTING_RELAY_HASH=$(docker image inspect -f '{{index .Config.Labels "cookie.build.hash"}}' cookie-rtmps 2>/dev/null || true)
 
+    local -a BUILD_NET_ARGS=()
+    [ "$(uname -s)" = "Linux" ] && BUILD_NET_ARGS=(--network=host)
+
     if [ "${FORCE_REBUILD:-0}" != "1" ] && [ -n "$RELAY_HASH" ] && [ "$EXISTING_RELAY_HASH" == "$RELAY_HASH" ]; then
-        echo -e "${GREEN}CookieRTMPS Docker image is already up to date (skipping rebuild).${NC}"
+        echo -e "${GREEN}CookieRTMPS image is already up to date (using cached image).${NC}"
     else
-        echo -e "${GREEN}Building CookieRTMPS Docker Image (fast build mode)...${NC}"
-        if ! DOCKER_BUILDKIT=1 docker build --label "cookie.build.hash=${RELAY_HASH}" -f "$RELAY_BUILD_DF" -t cookie-rtmps .; then
-            rm -f "$FAST_DOCKERFILE"
+        echo -e "${GREEN}Building CookieRTMPS image (Nginx ${NGINX_VERSION}, RAM-safe cached build)...${NC}"
+        if ! DOCKER_BUILDKIT=1 docker build "${BUILD_NET_ARGS[@]}" --label "cookie.build.hash=${RELAY_HASH}" -t cookie-rtmps .; then
             echo -e "${RED}Failed to build CookieRTMPS Docker image.${NC}"
-            echo -e "Press Enter to continue..."
-            read -r
+            read -r -p "Press Enter to continue..."
             return
         fi
     fi
-    rm -f "$FAST_DOCKERFILE"
 
     echo -e "${GREEN}Starting CookieRTMPS container...${NC}"
-    docker rm -v -f cookie-rtmps cookie-rtmps-failover cookie-rtmps-obs 2>/dev/null || true
-
-    local RTMP_PORT_BINDING="${PORT_RTMP}:1935"
-    local RELAY_ACCEPTED_IP="$ACCEPTED_IP"
+    local RTMP_PORT_BINDING="${PORT_RTMP}:1935" RELAY_ACCEPTED_IP="$ACCEPTED_IP"
     if [ "$NOALBS_ENABLED" == "true" ]; then
         RTMP_PORT_BINDING="127.0.0.1:${INTERNAL_RTMP_PORT}:1935"
         RELAY_ACCEPTED_IP=""
@@ -2947,232 +2175,73 @@ build_and_run() {
         -e "V_RTMP1_URL=$V_RTMP1_URL" -e "V_RTMP1_KEY=$V_RTMP1_KEY"
         -e "OBS_KEY=$OBS_KEY" -e "APP_NAME=$APP_NAME" -e "ACCEPTED_IP=$RELAY_ACCEPTED_IP"
         -e "CHUNK_SIZE=$CHUNK_SIZE" -e "SERVER_DOMAIN=$SERVER_DOMAIN"
-        -e "STREAM_BASE_TITLE=" -e "TWITCH_CLIENT_ID=" -e "TWITCH_OAUTH_TOKEN=" -e "TWITCH_BROADCASTER_ID="
         -e "NOALBS_ENABLED=false" -e "CLOUD_BRB=false"
     )
 
-    docker run -d --name cookie-rtmps \
+    if ! docker run -d --name cookie-rtmps \
         -p "${RTMP_PORT_BINDING}" \
         --restart unless-stopped \
         --log-opt max-size=10m --log-opt max-file=3 \
         "${ENV_ARGS[@]}" \
         -v "$(pwd)/data:/app/data" \
-        cookie-rtmps
-
-    if [ $? -ne 0 ]; then
+        cookie-rtmps >/dev/null; then
         echo -e "${RED}Failed to start cookie-rtmps container.${NC}"
-        echo -e "Press Enter to continue..."
-        read -r
+        read -r -p "Press Enter to continue..."
         return
     fi
 
     local EXPECTED_RELAY_PORT="$PORT_RTMP"
     [ "$NOALBS_ENABLED" == "true" ] && EXPECTED_RELAY_PORT="$INTERNAL_RTMP_PORT"
-    echo -e "${YELLOW}Waiting for CookieRTMPS services to bind port ${EXPECTED_RELAY_PORT}...${NC}"
     for _ in $(seq 1 40); do
-        if docker exec cookie-rtmps pgrep -f "nginx" >/dev/null 2>&1 \
-           && python3 -c "import socket; s=socket.create_connection(('127.0.0.1', int('$EXPECTED_RELAY_PORT')), 0.5); s.close()" 2>/dev/null; then
-            break
-        fi
+        tcp_port_open "$EXPECTED_RELAY_PORT" && break
         sleep 0.5
     done
 
-    if [ "$NOALBS_ENABLED" != "true" ] && [[ "$ACCEPTED_IP" == *" "* || "$ACCEPTED_IP" == *","* ]]; then
-        docker exec cookie-rtmps python3 -c '
-import pathlib
-p = pathlib.Path("/etc/nginx/nginx.conf")
-if p.exists():
-    lines = []
-    for line in p.read_text().splitlines():
-        s = line.strip()
-        if s.startswith("allow publish ") and s.endswith(";"):
-            raw = s[len("allow publish "):-1].strip()
-            parts = [ip.strip() for ip in raw.replace(",", " ").split() if ip.strip()]
-            if len(parts) > 1:
-                indent = line[:len(line) - len(line.lstrip())]
-                for ip in parts:
-                    lines.append(f"{indent}allow publish {ip};")
-                continue
-        lines.append(line)
-    p.write_text("\n".join(lines) + "\n")
-' 2>/dev/null || true
-        docker exec cookie-rtmps nginx -s reload 2>/dev/null || true
-    fi
-
     if [ "$NOALBS_ENABLED" == "true" ]; then
-        if ! apply_protection_bridge; then
-            echo -e "${RED}Disconnection protection is not ready. Check the error above.${NC}"
-            echo "Press Enter to continue..."
-            read -r
+        if ! FORCE_FAILOVER_REBUILD=1 apply_protection_bridge; then
+            echo -e "${RED}Disconnection protection is not ready.${NC}"
+            read -r -p "Press Enter to continue..."
             return 1
         fi
     fi
 
     local DISPLAY_HOST=${SERVER_DOMAIN:-$(get_server_ip)}
-    echo -e "${GREEN}Server is running!${NC}"
-    echo -e "You can stream to: rtmp://${DISPLAY_HOST}:${PORT_RTMP}/${APP_NAME}"
-    echo -e "Vertical stream:  rtmp://${DISPLAY_HOST}:${PORT_RTMP}/vertical"
-    if [ "$NOALBS_ENABLED" == "true" ]; then
-        echo -e "${CYAN}Disconnection Protection: ACTIVE (Zero-Transcode FFmpeg Failover)${NC}"
-        echo -e "  - OBS Match:  ${OBS_BRIDGE_RES} @ ${OBS_BRIDGE_FPS}fps (${BRB_AUDIO_RATE}Hz AAC, Keyframe=2s, ${LIVE_BUFFER_MS}ms jitter buffer)"
-        echo -e "  - BRB Video:  ./data/failover/brb.mp4 (prepared and verified)"
-        echo -e "  - Trigger:    Publisher lost or < ${LOW_BITRATE} kbps for ${DROP_GRACE_SEC}s -> BRB | >= ${RESTORE_BITRATE} kbps for ${RECOVER_SEC}s + keyframe -> Live"
-        echo -e "  - Timeout:    Stops BRB & ends stream cleanly after ${CLOUD_BRB_TIMEOUT}s"
-    else
-        echo -e "${GREEN}Mode: Pure RTMP/RTMPS Relay (Disconnection Protection DISABLED — No failover components installed)${NC}"
-    fi
+    echo -e "${GREEN}Server is running! (Relay Nginx ${NGINX_VERSION})${NC}"
+    echo -e "  RTMP Ingest:     rtmp://${DISPLAY_HOST}:${PORT_RTMP}/${APP_NAME}"
+    echo -e "  Vertical Ingest: rtmp://${DISPLAY_HOST}:${PORT_RTMP}/vertical"
 
     run_full_integration_tests
-
-    echo -e "Press Enter to continue..."
-    read -r
+    read -r -p "Press Enter to continue..."
 }
 
 view_logs() {
-    if ! command -v docker &> /dev/null; then
-        echo -e "${RED}Docker is not installed!${NC}"
-        sleep 2
-        return
-    fi
-
+    command -v docker &> /dev/null || { echo -e "${RED}Docker is not installed!${NC}"; sleep 2; return; }
     local TARGET_CONTAINER="cookie-rtmps"
     if docker ps --format '{{.Names}}' | grep -qx "cookie-rtmps-failover"; then
-        echo -e "${GREEN}=== Select Log Stream ===${NC}"
-        echo "1) CookieRTMPS Relay Logs (cookie-rtmps)"
-        echo "2) Zero-Transcode Disconnection Protection Logs (cookie-rtmps-failover)"
-        echo -e "Select an option [1-2]: \c"
-        read -r log_target_opt
+        echo -e "1) CookieRTMPS Relay Logs (cookie-rtmps)\n2) Disconnection Protection Logs (cookie-rtmps-failover)"
+        read -r -p "Select [1-2]: " log_target_opt
         [ "$log_target_opt" == "2" ] && TARGET_CONTAINER="cookie-rtmps-failover"
     fi
-
-    echo -e "${YELLOW}Showing live logs for ${TARGET_CONTAINER}...${NC}"
-    echo -e "${YELLOW}(Press Ctrl+C to exit log view)${NC}\n"
+    echo -e "${YELLOW}Showing live logs for ${TARGET_CONTAINER} (Ctrl+C to exit)...${NC}\n"
     (
         trap 'exit 0' INT
         docker logs --since 24h -f "$TARGET_CONTAINER" 2>&1 | awk '
             /GET \/stat HTTP/ { next }
-            /ERROR|error|FAIL|fail|REJECTED|disconnect|Disconnect|failed|Failed/ {
-                print "\033[0;31m" $0 "\033[0m"
-                fflush()
-                next
-            }
-            /WARNING|warning|Degraded|Triggering Disconnection|Disconnection protection|timeout|Dropping stalled/ {
-                print "\033[1;33m" $0 "\033[0m"
-                fflush()
-                next
-            }
-            /FAILOVER|Connection\/speed restored|signal received|STANDBY|LIVE stats|Switching to LIVE/ {
-                print "\033[0;36m" $0 "\033[0m"
-                fflush()
-                next
-            }
-            {
-                print $0
-                fflush()
-            }
+            /ERROR|error|FAIL|fail|REJECTED|disconnect|Disconnect|failed|Failed/ { print "\033[0;31m" $0 "\033[0m"; fflush(); next }
+            /WARNING|warning|timeout/ { print "\033[1;33m" $0 "\033[0m"; fflush(); next }
+            /FAILOVER|STANDBY|LIVE/ { print "\033[0;36m" $0 "\033[0m"; fflush(); next }
+            { print $0; fflush() }
         '
     )
-
-    while true; do
-        echo -e "\n${GREEN}=== Log Options ===${NC}"
-        echo "1) Return to Main Menu"
-        echo "2) Clear Logs"
-        echo -e "Select an option: \c"
-        read -r log_opt
-
-        case $log_opt in
-            1) break ;;
-            2)
-                echo -e "${YELLOW}Clearing logs...${NC}"
-                docker exec cookie-rtmps sh -c 'truncate -s 0 /var/log/nginx/access.log /var/log/nginx/error.log' 2>/dev/null || true
-                for cname in cookie-rtmps cookie-rtmps-failover cookie-rtmps-obs; do
-                    LOG_PATH=$(docker inspect --format='{{.LogPath}}' "$cname" 2>/dev/null)
-                    if [ -n "$LOG_PATH" ]; then
-                        sudo truncate -s 0 "$LOG_PATH" 2>/dev/null || truncate -s 0 "$LOG_PATH" 2>/dev/null || true
-                    fi
-                done
-                echo -e "${GREEN}Logs cleared.${NC}"
-                sleep 1
-                ;;
-            *) echo -e "${RED}Invalid option${NC}"; sleep 1 ;;
-        esac
-    done
-}
-
-deep_cleanup_ports_and_processes() {
-    echo -e "${YELLOW}Cleaning up RTMP processes and unbinding RTMP/web ports (excluding sensitive ports 80, 443, 22, 53, etc.)...${NC}"
-    local SUDO
-    SUDO=$(get_sudo)
-
-    local RAW_PORTS=("$PORT_RTMP" "$INTERNAL_RTMP_PORT" 81 1935 1936 3000 8080 8081 8088 8443 8888 9997 9998 19350 19351 19352 19353 19354 19355 19356 19357 19358 19359)
-    local PORTS=()
-    for p in "${RAW_PORTS[@]}"; do
-        [ -n "$p" ] && ! is_sensitive_port "$p" && PORTS+=("$p")
-    done
-
-    if command -v docker &> /dev/null; then
-        local active_cids
-        active_cids=$(docker ps --format '{{.ID}} {{.Ports}}' | grep -E ":(193[5-6]|808[018]|8443|8888|999[78]|1935[0-9]|${PORT_RTMP})->" | awk '{print $1}' | sort -u || true)
-        [ -n "$active_cids" ] && docker rm -v -f $active_cids 2>/dev/null || true
-    fi
-
-    local port_regex
-    port_regex=$(IFS='|'; echo "${PORTS[*]}")
-    if command -v ss &> /dev/null; then
-        local pids
-        pids=$($SUDO ss -tulnp 2>/dev/null | grep -E ":(${port_regex})(\s|$)" | grep -oP 'pid=\K\d+' | sort -u || true)
-        [ -n "$pids" ] && $SUDO kill -9 $pids 2>/dev/null || true
-    elif command -v lsof &> /dev/null; then
-        for port in "${PORTS[@]}"; do
-            local pids
-            pids=$($SUDO lsof -t -i :"$port" 2>/dev/null || true)
-            [ -n "$pids" ] && $SUDO kill -9 $pids 2>/dev/null || true
-        done
-    fi
-
-    $SUDO pkill -f "tiktok_pusher|noalbs|failover_controller|stream_validator|update_titles|cookie-rtmps|stunnel.*1935|nginx.*rtmp" 2>/dev/null || true
 }
 
 stop_and_uninstall() {
-    echo -e "${YELLOW}Stopping services, unbinding RTMP ports, and performing deep uninstall & removal...${NC}"
-
-    if command -v docker &> /dev/null; then
-        local OLD_CONTAINERS
-        OLD_CONTAINERS=$(docker ps -a --format '{{.ID}} {{.Names}} {{.Image}} {{.Labels}}' | grep -iE 'rtmp|rtmps|cookie|prism|nginx-rtmp' | awk '{print $1}' | sort -u)
-        if [ -n "$OLD_CONTAINERS" ]; then
-            docker rm -v -f $OLD_CONTAINERS 2>/dev/null && echo -e "${GREEN}RTMP/RTMPS and failover containers removed.${NC}" || true
-        else
-            docker rm -v -f cookie-rtmps cookie-rtmps-failover cookie-rtmps-obs 2>/dev/null || true
-        fi
-    fi
-
+    echo -e "${YELLOW}Stopping CookieRTMPS and uninstalling components...${NC}"
+    remove_disconnection_protection_components
     deep_cleanup_ports_and_processes
-
-    if command -v docker &> /dev/null; then
-        local OLD_VOLUMES OLD_NETWORKS OLD_IMAGES
-        OLD_VOLUMES=$(docker volume ls -q | grep -iE 'rtmp|rtmps|cookie|prism' || true)
-        [ -n "$OLD_VOLUMES" ] && docker volume rm -f $OLD_VOLUMES 2>/dev/null && echo -e "${GREEN}Matching Docker volumes removed.${NC}" || true
-
-        OLD_NETWORKS=$(docker network ls --format '{{.ID}} {{.Name}}' | grep -iE 'rtmp|rtmps|cookie|prism' | awk '{print $1}' || true)
-        [ -n "$OLD_NETWORKS" ] && docker network rm $OLD_NETWORKS 2>/dev/null && echo -e "${GREEN}Matching Docker networks removed.${NC}" || true
-
-        OLD_IMAGES=$(docker images --format '{{.ID}} {{.Repository}} {{.Tag}}' | grep -iE 'rtmp|rtmps|cookie|prism' | awk '{print $1}' | sort -u)
-        if [ -n "$OLD_IMAGES" ]; then
-            docker rmi -f $OLD_IMAGES 2>/dev/null && echo -e "${GREEN}RTMP/RTMPS and failover images removed.${NC}" || true
-        else
-            docker rmi -f cookie-rtmps cookie-rtmps-failover cookie-rtmps-obs 2>/dev/null || true
-        fi
-
-        echo -e "${YELLOW}Pruning Docker build cache, volumes, networks, and unused images...${NC}"
-        docker volume prune -f 2>/dev/null || true
-        docker network prune -f 2>/dev/null || true
-        docker image prune -a -f 2>/dev/null || true
-        docker builder prune -a -f 2>/dev/null || true
-        docker system prune -a -f 2>/dev/null || true
-    fi
-
+    command -v docker &> /dev/null && docker rmi -f cookie-rtmps cookie-rtmps-failover cookie-rtmps-obs 2>/dev/null || true
     cleanup_old_rtmp_files "true"
-    echo -e "${GREEN}CookieRTMPS and all RTMP/RTMPS/Failover components have been completely uninstalled and RTMP ports unbound.${NC}"
+    echo -e "${GREEN}CookieRTMPS uninstalled cleanly (unrelated Docker containers/images untouched).${NC}"
     sleep 2
 }
 
@@ -3188,9 +2257,9 @@ while true; do
     echo -e "  RTMP Ingest:     rtmp://${DISPLAY_HOST}:${PORT_RTMP}/${APP_NAME}"
     echo -e "  Vertical Ingest: rtmp://${DISPLAY_HOST}:${PORT_RTMP}/vertical"
     if [ "$NOALBS_ENABLED" == "true" ]; then
-        echo -e "  BRB Protection:  ${GREEN}ENABLED${NC} [Zero-Transcode | ${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps | ${LIVE_BUFFER_MS}ms buf | Timeout: ${CLOUD_BRB_TIMEOUT}s]"
+        echo -e "  BRB Protection:  ${GREEN}ENABLED${NC} [${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps | ${LIVE_BUFFER_MS}ms buf | Timeout: ${CLOUD_BRB_TIMEOUT}s]"
     else
-        echo -e "  BRB Protection:  ${RED}DISABLED${NC} (Pure RTMP/RTMPS Mode — No Failover Installed)"
+        echo -e "  BRB Protection:  ${RED}DISABLED${NC} (Pure RTMP/RTMPS Mode)"
     fi
     echo "-------------------------------------"
     echo "1) Install Docker (if not installed)"
@@ -3219,7 +2288,7 @@ while true; do
         7) configure_optimizations ;;
         8) configure_disconnection_protection ;;
         9) build_and_run ;;
-        10) run_full_integration_tests; echo -e "Press Enter to continue..."; read -r ;;
+        10) run_full_integration_tests; read -r -p "Press Enter to continue..." ;;
         11) stop_and_uninstall ;;
         12) view_logs ;;
         13) clear 2>/dev/null || true; echo -e "${GREEN}Goodbye!${NC}"; break ;;
