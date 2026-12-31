@@ -78,6 +78,7 @@ RECOVER_SEC="3"
 OBS_BRIDGE_RES="1920x1080"
 OBS_BRIDGE_FPS="30"
 BRB_AUDIO_RATE="48000"
+LIVE_BUFFER_MS="500"
 
 CONFIG_FILE="$SCRIPT_DIR/rtmp_config.env"
 PERSIST_USER_DIR="$HOME/.cookie-rtmps"
@@ -95,7 +96,7 @@ CONFIG_VARS=(
     V_RTMP1_URL V_RTMP1_KEY OBS_KEY APP_NAME ACCEPTED_IP SERVER_DOMAIN CHUNK_SIZE
     NOALBS_ENABLED CLOUD_BRB BRB_VIDEO_URL BRB_VIDEO_LOOP CLOUD_BRB_TIMEOUT
     LOW_BITRATE RESTORE_BITRATE DROP_GRACE_SEC RECOVER_SEC
-    OBS_BRIDGE_RES OBS_BRIDGE_FPS BRB_AUDIO_RATE PORT_RTMP
+    OBS_BRIDGE_RES OBS_BRIDGE_FPS BRB_AUDIO_RATE LIVE_BUFFER_MS PORT_RTMP
 )
 
 get_sudo() {
@@ -203,6 +204,7 @@ sync_and_preserve_installation() {
     [ -z "$OBS_BRIDGE_RES" ] && OBS_BRIDGE_RES="1920x1080"
     [ -z "$OBS_BRIDGE_FPS" ] && OBS_BRIDGE_FPS="30"
     [ -z "$BRB_AUDIO_RATE" ] && BRB_AUDIO_RATE="48000"
+    [ -z "$LIVE_BUFFER_MS" ] && LIVE_BUFFER_MS="500"
 
     local old_install_dirs=(
         "$(dirname "$SCRIPT_DIR")"
@@ -802,6 +804,41 @@ PY_WG_EOF
     fi
 }
 
+normalize_whitelist_entries() {
+    local raw="${1//,/ }"
+    if command -v python3 &> /dev/null; then
+        python3 - "$raw" << 'PY_WL_NORM'
+import ipaddress
+import sys
+
+out = []
+invalid = []
+for tok in sys.argv[1].replace(",", " ").split():
+    try:
+        if "/" in tok:
+            net = ipaddress.ip_network(tok, strict=False)
+            if net.prefixlen == 0:
+                invalid.append(tok)
+                continue
+            entry = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+        else:
+            entry = str(ipaddress.ip_address(tok))
+    except ValueError:
+        invalid.append(tok)
+        continue
+    if entry not in out:
+        out.append(entry)
+
+if invalid:
+    sys.stderr.write("Invalid IP/CIDR ignored: " + " ".join(invalid) + "\n")
+    sys.exit(2)
+print(" ".join(out))
+PY_WL_NORM
+    else
+        echo "$raw"
+    fi
+}
+
 append_unique_whitelist_entries() {
     local current="${1//,/ }"
     local additions="${2//,/ }"
@@ -859,9 +896,14 @@ configure_whitelist() {
                 fi
 
                 if [ -n "$NEW_WHITELIST" ]; then
+                    local CLEAN_WL
+                    if CLEAN_WL=$(normalize_whitelist_entries "$NEW_WHITELIST"); then
+                        NEW_WHITELIST="$CLEAN_WL"
+                    fi
                     ACCEPTED_IP="$NEW_WHITELIST"
                     echo -e "${GREEN}IP Whitelist updated to: $ACCEPTED_IP${NC}"
                     save_config
+                    [ "$NOALBS_ENABLED" == "true" ] && echo -e "${YELLOW}Apply changes via Menu 8 -> Option 8 (between broadcasts) to update the running failover bridge.${NC}"
                 else
                     echo -e "${RED}No IPs detected to add.${NC}"
                 fi
@@ -871,9 +913,18 @@ configure_whitelist() {
                 echo -e "Enter IP address or CIDR subnet to add (space or comma-separated supported): \c"
                 read -r ip_input
                 if [ -n "$ip_input" ]; then
-                    ACCEPTED_IP=$(append_unique_whitelist_entries "$ACCEPTED_IP" "$ip_input")
-                    echo -e "${GREEN}IP Whitelist updated to: $ACCEPTED_IP${NC}"
-                    save_config
+                    local CLEAN_INPUT
+                    if ! CLEAN_INPUT=$(normalize_whitelist_entries "$ip_input"); then
+                        echo -e "${RED}No changes saved. Enter valid IPv4/IPv6 addresses or CIDR subnets (e.g. 10.18.0.0/24).${NC}"
+                        sleep 2
+                        continue
+                    fi
+                    if [ -n "$CLEAN_INPUT" ]; then
+                        ACCEPTED_IP=$(append_unique_whitelist_entries "$ACCEPTED_IP" "$CLEAN_INPUT")
+                        echo -e "${GREEN}IP Whitelist updated to: $ACCEPTED_IP${NC}"
+                        save_config
+                        [ "$NOALBS_ENABLED" == "true" ] && echo -e "${YELLOW}Apply changes via Menu 8 -> Option 8 (between broadcasts) to update the running failover bridge.${NC}"
+                    fi
                 fi
                 sleep 1
                 ;;
@@ -881,6 +932,7 @@ configure_whitelist() {
                 ACCEPTED_IP=""
                 echo -e "${GREEN}IP Whitelist disabled. All IPs allowed.${NC}"
                 save_config
+                [ "$NOALBS_ENABLED" == "true" ] && echo -e "${YELLOW}Apply changes via Menu 8 -> Option 8 (between broadcasts) to update the running failover bridge.${NC}"
                 sleep 1
                 ;;
             4|"") break ;;
@@ -903,7 +955,7 @@ configure_disconnection_protection() {
         echo "1) Toggle Disconnection Protection (Currently: $( [ "$NOALBS_ENABLED" == "true" ] && echo "ON" || echo "OFF" ))"
         echo "2) BRB URL or local ./data/brb.mp4  (Current: ${BRB_VIDEO_URL:-(None)})"
         echo "3) BRB Disconnect Timeout          (Current: ${CLOUD_BRB_TIMEOUT}s)"
-        echo "4) Match Desktop OBS Settings      (Current: ${OBS_BRIDGE_RES} @ ${OBS_BRIDGE_FPS}fps, ${BRB_AUDIO_RATE}Hz)"
+        echo "4) Match Desktop OBS Settings      (Current: ${OBS_BRIDGE_RES} @ ${OBS_BRIDGE_FPS}fps, ${BRB_AUDIO_RATE}Hz, ${LIVE_BUFFER_MS}ms buf)"
         echo "5) Trigger / Recovery Sensitivity  (Drop < ${LOW_BITRATE}k for ${DROP_GRACE_SEC}s | Restore >= ${RESTORE_BITRATE}k for ${RECOVER_SEC}s)"
         echo "6) End an active BRB broadcast now"
         echo "7) Back to Main Menu"
@@ -982,6 +1034,14 @@ configure_disconnection_protection() {
                     BRB_AUDIO_RATE="$ar_in"
                 elif [ -n "$ar_in" ]; then
                     echo -e "${RED}Invalid sample rate. Keeping ${BRB_AUDIO_RATE}.${NC}"
+                fi
+
+                echo -e "Live RTMP Jitter Buffer ms (100-3000, default 500; Current: ${LIVE_BUFFER_MS}): \c"
+                read -r buf_in
+                if [[ "$buf_in" =~ ^[0-9]+$ ]] && [ "$buf_in" -ge 100 ] && [ "$buf_in" -le 3000 ]; then
+                    LIVE_BUFFER_MS="$buf_in"
+                elif [ -n "$buf_in" ]; then
+                    echo -e "${RED}Invalid buffer (use 100-3000 ms). Keeping ${LIVE_BUFFER_MS}.${NC}"
                 fi
                 save_config
                 sleep 1
@@ -1192,6 +1252,7 @@ DOCKERFILE_EOF
 
     cat << 'SETUP_NGINX_EOF' > "$BRIDGE_DIR/setup_nginx.py"
 #!/usr/bin/env python3
+import ipaddress
 import os
 
 PORT_RTMP = os.environ.get("PORT_RTMP", "1935")
@@ -1202,6 +1263,13 @@ CHUNK_SIZE = os.environ.get("CHUNK_SIZE", "4096")
 ACCEPTED_IP = os.environ.get("ACCEPTED_IP", "").strip()
 RELAY_HOST = os.environ.get("RELAY_HOST", "127.0.0.1")
 
+try:
+    drop_grace_sec = max(1, int(os.environ.get("DROP_GRACE_SEC", "5")))
+except ValueError:
+    drop_grace_sec = 5
+# Give desktop OBS room to recover from brief WAN hitches before Nginx drops the TCP publisher.
+drop_idle_sec = max(20, drop_grace_sec + 10)
+
 rtmp_mod_candidates = [
     "/usr/lib/nginx/modules/ngx_rtmp_module.so",
     "/usr/share/nginx/modules/ngx_rtmp_module.so",
@@ -1209,14 +1277,24 @@ rtmp_mod_candidates = [
 ]
 rtmp_mod_path = next((p for p in rtmp_mod_candidates if os.path.exists(p)), rtmp_mod_candidates[0])
 
+raw_tokens = [tok.strip() for tok in ACCEPTED_IP.replace(",", " ").split() if tok.strip()]
 allow_rules = "            allow publish 127.0.0.1;\n"
-ip_entries = []
-for raw_ip in ACCEPTED_IP.replace(",", " ").split():
-    clean_ip = raw_ip.strip()
-    if clean_ip and clean_ip != "127.0.0.1" and clean_ip not in ip_entries:
-        ip_entries.append(clean_ip)
-
-if ip_entries or "127.0.0.1" in ACCEPTED_IP.replace(",", " ").split():
+if raw_tokens:
+    # Fail closed if ACCEPTED_IP is non-empty: validate/normalize every entry and reject malformed input.
+    ip_entries = []
+    for raw_ip in raw_tokens:
+        try:
+            if "/" in raw_ip:
+                net = ipaddress.ip_network(raw_ip, strict=False)
+                if net.prefixlen == 0:
+                    raise ValueError("0-prefix wildcard CIDR not permitted in whitelist")
+                clean_ip = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+            else:
+                clean_ip = str(ipaddress.ip_address(raw_ip))
+        except ValueError as exc:
+            raise SystemExit(f"Invalid ACCEPTED_IP entry '{raw_ip}': {exc}")
+        if clean_ip != "127.0.0.1" and clean_ip not in ip_entries:
+            ip_entries.append(clean_ip)
     if RELAY_HOST != "127.0.0.1":
         allow_rules += "            allow publish 172.16.0.0/12;\n"
     for ip_entry in ip_entries:
@@ -1235,14 +1313,17 @@ if OBS_KEY:
 
 nginx_conf = f"""load_module {rtmp_mod_path};
 worker_processes 1;
+error_log /dev/stderr warn;
 events {{
     worker_connections 1024;
 }}
 
 rtmp {{
     server {{
-        listen {PORT_RTMP};
+        listen {PORT_RTMP} so_keepalive=15s:5s:3;
         chunk_size {CHUNK_SIZE};
+        ack_window 5000000;
+        max_message 8M;
         timeout 15s;
         ping 5s;
         ping_timeout 5s;
@@ -1255,7 +1336,7 @@ rtmp {{
             wait_key on;
             wait_video on;
             idle_streams off;
-            drop_idle_publisher 5s;
+            drop_idle_publisher {drop_idle_sec}s;
 {allow_rules}{on_publish_directive}            allow play 127.0.0.1;
             deny play all;
         }}
@@ -1268,7 +1349,9 @@ rtmp {{
             wait_key on;
             wait_video on;
             drop_idle_publisher 10s;
-{allow_rules}{on_publish_directive}            push rtmp://{RELAY_HOST}:{INTERNAL_RTMP_PORT}/vertical;
+{allow_rules}{on_publish_directive}            allow play 127.0.0.1;
+            deny play all;
+            push rtmp://{RELAY_HOST}:{INTERNAL_RTMP_PORT}/vertical;
         }}
     }}
 }}
@@ -1280,6 +1363,8 @@ http {{
 
     server {{
         listen 127.0.0.1:8090;
+        allow 127.0.0.1;
+        deny all;
 
         location /stat {{
             rtmp_stat all;
@@ -1304,14 +1389,16 @@ SETUP_NGINX_EOF
 
     cat << 'CONTROLLER_PY_EOF' > "$BRIDGE_DIR/failover_controller.py"
 #!/usr/bin/env python3
-"""Switch compressed H.264/AAC at FLV keyframes. No live video encoding."""
+"""Zero-transcode VPS RTMP failover switcher with low-jitter FLV relay."""
 import http.client
 import logging
 import os
 import select
 import signal
+import struct
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -1320,25 +1407,198 @@ from urllib.parse import urlencode
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [FAILOVER] %(message)s", stream=sys.stdout)
 log = logging.getLogger("rtmp-failover")
 clock = time.monotonic
+
 APP = os.getenv("APP_NAME", "live")
 KEY = os.getenv("OBS_KEY", "")
-INPUT = "rtmp://127.0.0.1:{}/{}".format(os.getenv("PORT_RTMP", "1935"), APP)
-OUTPUT = "rtmp://{}:{}/{}/{}".format(os.getenv("RELAY_HOST", "127.0.0.1"),
-                                     os.getenv("INTERNAL_RTMP_PORT", "19359"), APP,
-                                     KEY or "cookiertmps")
+PORT_RTMP = os.getenv("PORT_RTMP", "1935")
+RELAY_HOST = os.getenv("RELAY_HOST", "127.0.0.1")
+INTERNAL_RTMP_PORT = os.getenv("INTERNAL_RTMP_PORT", "19359")
+INPUT = "rtmp://127.0.0.1:{}/{}".format(PORT_RTMP, APP)
+OUTPUT = "rtmp://{}:{}/{}/{}".format(RELAY_HOST, INTERNAL_RTMP_PORT, APP, KEY or "cookiertmps")
 BRB_PATH = "/app/data/failover/brb.mp4"
+
 LOW = max(1, int(os.getenv("LOW_BITRATE", "400")))
 RESTORE = max(LOW, int(os.getenv("RESTORE_BITRATE", "400")))
 GRACE = max(1, int(os.getenv("DROP_GRACE_SEC", "5")))
 RECOVER = max(1, int(os.getenv("RECOVER_SEC", "3")))
 TIMEOUT = max(1, int(os.getenv("CLOUD_BRB_TIMEOUT", "300")))
-FRAME_MS = max(1, round(1000 / int(os.getenv("OBS_BRIDGE_FPS", "30"))))
-FF = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"]
-COPY = ["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
-        "-max_interleave_delta", "250000", "-flush_packets", "1",
-        "-flvflags", "no_duration_filesize+no_sequence_end", "-f", "flv"]
-PROBE = ["-analyzeduration", "300000", "-probesize", "1000000"]
-AUDIO, VIDEO = 8, 9
+TARGET_RES = os.getenv("OBS_BRIDGE_RES", "1920x1080")
+TARGET_FPS = max(1, int(os.getenv("OBS_BRIDGE_FPS", "30")))
+TARGET_AUDIO_RATE = max(8000, int(os.getenv("BRB_AUDIO_RATE", "48000")))
+LIVE_BUFFER_MS = min(3000, max(100, int(os.getenv("LIVE_BUFFER_MS", "500"))))
+DEFAULT_FRAME_MS = max(1, round(1000 / TARGET_FPS))
+
+AUDIO, VIDEO, SCRIPT = 8, 9, 18
+MAX_PENDING_BYTES = 16 * 1024 * 1024
+MAX_READ_CHUNKS = 4
+AUDIO_WAIT_SEC = 1.5
+SET_DATA_FRAME = b"\x02\x00\x0d@setDataFrame"
+ON_META_DATA = b"\x02\x00\x0aonMetaData"
+
+FF = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning"]
+# Keep native AVCC straight through FLV (no Annex-B bitstream filter on FLV/RTMP).
+# Use a 100ms interleave ceiling (never 0, which waits forever) and flush promptly.
+READ_COPY = [
+    "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+    "-max_interleave_delta", "100000", "-flush_packets", "1",
+    "-flvflags", "no_duration_filesize+no_sequence_end", "-f", "flv",
+]
+PUB_COPY = [
+    "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+    "-max_interleave_delta", "100000", "-flush_packets", "1",
+    "-flvflags", "no_duration_filesize+no_sequence_end", "-f", "flv",
+]
+LIVE_PROBE = [
+    "-analyzeduration", "1000000", "-probesize", "2000000",
+    "-fflags", "+discardcorrupt",
+    "-rw_timeout", "5000000", "-rtmp_live", "live",
+    "-rtmp_buffer", str(LIVE_BUFFER_MS),
+]
+PUB_PROBE = ["-analyzeduration", "500000", "-probesize", "1000000"]
+
+
+def _drain_stderr(label, proc):
+    """Log FFmpeg warnings/errors without blocking subprocess pipes."""
+    stream = proc.stderr
+    if not stream:
+        return
+    last_msg = None
+    repeats = 0
+    try:
+        for raw in iter(stream.readline, b""):
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            if len(line) > 400:
+                line = line[:400] + "..."
+            if line == last_msg:
+                repeats += 1
+                if repeats in (5, 25, 100):
+                    log.warning("[%s] (x%d) %s", label, repeats + 1, line)
+                continue
+            last_msg = line
+            repeats = 0
+            log.warning("[%s] %s", label, line)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _amf0_read_value(data, pos):
+    if pos >= len(data):
+        return None, len(data), False
+    marker = data[pos]
+    pos += 1
+    if marker == 0x00:  # Number (IEEE-754 double BE)
+        if pos + 8 > len(data):
+            return None, pos, False
+        return struct.unpack(">d", data[pos:pos + 8])[0], pos + 8, True
+    if marker == 0x01:  # Boolean
+        if pos + 1 > len(data):
+            return None, pos, False
+        return bool(data[pos]), pos + 1, True
+    if marker == 0x02:  # String
+        if pos + 2 > len(data):
+            return None, pos, False
+        slen = int.from_bytes(data[pos:pos + 2], "big")
+        pos += 2
+        if pos + slen > len(data):
+            return None, pos, False
+        return data[pos:pos + slen].decode("utf-8", errors="replace"), pos + slen, True
+    if marker in (0x05, 0x06):  # Null / Undefined
+        return None, pos, True
+    if marker == 0x08:  # ECMA Array
+        if pos + 4 > len(data):
+            return None, pos, False
+        pos += 4
+        obj = {}
+        while pos + 3 <= len(data):
+            if data[pos:pos + 3] == b"\x00\x00\x09":
+                return obj, pos + 3, True
+            klen = int.from_bytes(data[pos:pos + 2], "big")
+            pos += 2
+            if pos + klen > len(data):
+                return obj, pos, False
+            key = data[pos:pos + klen].decode("utf-8", errors="replace")
+            pos += klen
+            val, pos, ok = _amf0_read_value(data, pos)
+            if not ok:
+                return obj, pos, False
+            obj[key] = val
+        return obj, pos, False
+    if marker == 0x03:  # Object
+        obj = {}
+        while pos + 3 <= len(data):
+            if data[pos:pos + 3] == b"\x00\x00\x09":
+                return obj, pos + 3, True
+            klen = int.from_bytes(data[pos:pos + 2], "big")
+            pos += 2
+            if pos + klen > len(data):
+                return obj, pos, False
+            key = data[pos:pos + klen].decode("utf-8", errors="replace")
+            pos += klen
+            val, pos, ok = _amf0_read_value(data, pos)
+            if not ok:
+                return obj, pos, False
+            obj[key] = val
+        return obj, pos, False
+    if marker == 0x0A:  # Strict array
+        if pos + 4 > len(data):
+            return None, pos, False
+        count = int.from_bytes(data[pos:pos + 4], "big")
+        pos += 4
+        if count > 256:
+            return None, pos, False
+        items = []
+        for _ in range(count):
+            val, pos, ok = _amf0_read_value(data, pos)
+            if not ok:
+                return items, pos, False
+            items.append(val)
+        return items, pos, True
+    if marker == 0x0B:  # Date
+        if pos + 10 > len(data):
+            return None, pos, False
+        return struct.unpack(">d", data[pos:pos + 8])[0], pos + 10, True
+    if marker == 0x0C:  # Long string
+        if pos + 4 > len(data):
+            return None, pos, False
+        slen = int.from_bytes(data[pos:pos + 4], "big")
+        pos += 4
+        if pos + slen > len(data):
+            return None, pos, False
+        return data[pos:pos + slen].decode("utf-8", errors="replace"), pos + slen, True
+    return None, pos, False
+
+
+def parse_metadata_tag(tag):
+    """Normalize an FLV onMetaData script tag and extract key stream fields."""
+    if len(tag) < 15:
+        return None, {}
+    payload = bytes(tag[11:-4])
+    if payload.startswith(SET_DATA_FRAME):
+        payload = payload[len(SET_DATA_FRAME):]
+    if not payload.startswith(ON_META_DATA):
+        return None, {}
+    info = {}
+    parsed, _, ok = _amf0_read_value(payload, len(ON_META_DATA))
+    if ok and isinstance(parsed, dict):
+        for field in ("width", "height", "framerate", "audiosamplerate", "videodatarate", "audiodatarate"):
+            val = parsed.get(field)
+            if isinstance(val, (int, float)) and val > 0:
+                info[field] = val
+    size = len(payload)
+    header = (
+        bytes([SCRIPT])
+        + size.to_bytes(3, "big")
+        + b"\x00\x00\x00\x00\x00\x00\x00"
+    )
+    normalized = bytearray(header + payload + (11 + size).to_bytes(4, "big"))
+    return normalized, info
 
 
 def local_get(path):
@@ -1363,9 +1623,14 @@ def publishers():
             name = stream.findtext("name", "")
             if KEY and name != KEY:
                 continue
+            bytes_text = stream.findtext("bytes_in")
+            if bytes_text is None:
+                continue
             for client in stream.findall("client"):
                 if client.find("publishing") is not None:
-                    found[name] = (int(client.findtext("id")), int(stream.findtext("bytes_in")))
+                    id_text = client.findtext("id")
+                    if id_text is not None:
+                        found[name] = (int(id_text), int(bytes_text))
     return clock(), found
 
 
@@ -1380,126 +1645,218 @@ def drop_client(client_id):
 def stop(proc):
     if proc.poll() is None:
         if proc.stdout:
-            # Input only, never wait for FFmpeg to write a trailer into a full pipe.
+            # Input only: terminate promptly instead of waiting on a full pipe.
             proc.kill()
         elif proc.stdin:
-            proc.stdin.close()
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         else:
             proc.terminate()
         try:
-            proc.wait(timeout=0.3)
+            proc.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
     for pipe in (proc.stdin, proc.stdout):
         if pipe:
-            pipe.close()
+            try:
+                pipe.close()
+            except OSError:
+                pass
 
 
 class Reader:
-    """One FLV pipe per input. Never wait for a partial tag on a stalled connection."""
-    def __init__(self, source, looping=False):
-        # FFmpeg 5.1 flushes bitstream filters at the first loop boundary.
-        # The pre-encoded card already carries SPS/PPS at each keyframe.
-        headers = [] if looping else ["-bsf:v", "h264_mp4toannexb"]
-        cmd = FF + source + headers + COPY + ["pipe:1"]
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    """One non-blocking FLV pipe per input source."""
+    def __init__(self, label, source):
+        self.label = label
+        cmd = FF + source + READ_COPY + ["pipe:1"]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.pipe = self.proc.stdout
+        os.set_blocking(self.pipe.fileno(), False)
+        self.stderr_thread = threading.Thread(target=_drain_stderr, args=(label, self.proc), daemon=True)
+        self.stderr_thread.start()
         self.pending = bytearray()
         self.last_video = clock()
         self.frames = 0
         self.headers = {}
+        self.metadata = None
+        self.meta_info = {}
         self.have_header = False
         self.offset = 0
+        self.start_dts = 0
+        self.audio_synced = False
 
     def packets(self):
-        block = os.read(self.pipe.fileno(), 65536)
-        if not block:
-            raise EOFError
-        self.pending.extend(block)
+        eof = False
+        for _ in range(MAX_READ_CHUNKS):
+            try:
+                block = os.read(self.pipe.fileno(), 65536)
+            except BlockingIOError:
+                break
+            if not block:
+                eof = True
+                break
+            self.pending.extend(block)
+            if len(block) < 65536:
+                break
+
         buf = self.pending
         if not self.have_header:
             if len(buf) < 13:
+                if eof:
+                    raise EOFError
                 return
             if buf[:4] != b"FLV\x01" or int.from_bytes(buf[5:9], "big") != 9:
                 raise ValueError("bad FLV header")
             del buf[:13]
             self.have_header = True
+
         while len(buf) >= 11:
             size = int.from_bytes(buf[1:4], "big")
             if len(buf) < size + 15:
-                return
+                break
             kind = buf[0]
             stamp = int.from_bytes(buf[4:7], "big") | (buf[7] << 24)
             tag = buf[:size + 15]
             del buf[:size + 15]
+
+            if kind == SCRIPT:
+                norm, info = parse_metadata_tag(tag)
+                if norm is not None:
+                    self.metadata = norm
+                    if info:
+                        self.meta_info = info
+                continue
             if kind not in (AUDIO, VIDEO) or size < 2:
                 continue
             if kind == VIDEO and (tag[11] & 15) != 7:
-                raise ValueError("expected H.264 video")
-            if kind == AUDIO and tag[11] >> 4 != 10:
-                raise ValueError("expected AAC audio")
+                raise ValueError("expected H.264 video (codec id %d)" % (tag[11] & 15))
+            if kind == AUDIO and (tag[11] >> 4) != 10:
+                raise ValueError("expected AAC audio (format %d)" % (tag[11] >> 4))
+
             if tag[12] == 0:
-                self.headers[kind] = tag
+                prev = self.headers.get(kind)
+                self.headers[kind] = bytearray(tag)
+                if prev is not None and prev[11:] != tag[11:]:
+                    # Mid-stream SPS/PPS or AAC config update.
+                    yield kind, stamp, bytearray(tag), True
             elif tag[12] == 1 and kind in self.headers:
                 if kind == VIDEO:
                     self.frames += 1
                     self.last_video = clock()
-                yield kind, stamp, tag
+                yield kind, stamp, bytearray(tag), False
+
+        if eof:
+            raise EOFError
 
 
 class Publisher:
-    """One RTMP connection per broadcast. Rebase decode time, preserve AVC composition time."""
-    def __init__(self, audio):
-        cmd = FF + PROBE + ["-f", "flv", "-i", "pipe:0"] + COPY + ["-rw_timeout", "5000000", OUTPUT]
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    """Single persistent RTMP output connection across LIVE <-> BRB switches."""
+    def __init__(self, audio, metadata=None, frame_ms=DEFAULT_FRAME_MS):
+        cmd = (
+            FF + PUB_PROBE + ["-f", "live_flv", "-i", "pipe:0"]
+            + PUB_COPY + ["-rw_timeout", "5000000", OUTPUT]
+        )
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         self.pipe = self.proc.stdin
         os.set_blocking(self.pipe.fileno(), False)
+        self.stderr_thread = threading.Thread(target=_drain_stderr, args=("publisher", self.proc), daemon=True)
+        self.stderr_thread.start()
         self.audio = audio
-        self.pending = bytearray(b"FLV\x01" + bytes([5 if audio else 1]) + b"\0\0\0\x09\0\0\0\0")
+        self.frame_ms = max(1, frame_ms)
+        self.pending = bytearray(b"FLV\x01" + bytes([5 if audio else 1]) + b"\x00\x00\x00\x09\x00\x00\x00\x00")
+        if metadata is not None:
+            self.pending.extend(metadata)
         self.last_write = clock()
         self.last = {VIDEO: -1, AUDIO: -1}
         self.max_pts = None
         self.source = None
+        self.rebases = 0
 
     def queue(self, tag, stamp):
-        # FLV uses three big-endian bytes then the high byte of the timestamp.
-        tag[4:7] = (stamp & 0xffffff).to_bytes(3, "big")
-        tag[7] = (stamp >> 24) & 255
+        stamp = max(0, int(stamp))
+        # FLV uses 24-bit lower timestamp then 8-bit extended high byte.
+        tag[4:7] = (stamp & 0xFFFFFF).to_bytes(3, "big")
+        tag[7] = (stamp >> 24) & 0xFF
         if not self.pending:
             self.last_write = clock()
         self.pending.extend(tag)
 
-    def send(self, reader, kind, stamp, tag):
+    def send(self, reader, kind, stamp, tag, is_config=False):
         if kind == AUDIO and not self.audio:
             return
+        if is_config:
+            if self.source is reader:
+                target_ts = max(0, self.last[kind] + 1)
+                self.queue(tag, target_ts)
+            return
+
         cts = int.from_bytes(tag[13:16], "big", signed=True) if kind == VIDEO else 0
+        if cts < -10000 or cts > 10000:
+            cts = 0
+
         if self.source is not reader:
-            if kind != VIDEO or tag[11] >> 4 != 1:
+            if kind != VIDEO or (tag[11] >> 4) != 1:
                 return
             self.source = reader
             start = 0
             if self.max_pts is not None:
-                # B frames can still be queued for display after the last decoded frame.
-                start = max(self.last[VIDEO] + FRAME_MS, self.last[AUDIO] + 1,
-                            self.max_pts + FRAME_MS - cts)
+                # Account for any in-flight B-frame display time from the prior source.
+                start = max(
+                    self.last[VIDEO] + self.frame_ms,
+                    self.last[AUDIO] + 1,
+                    self.max_pts + self.frame_ms - cts,
+                )
             reader.offset = start - stamp
-            for track, config in reader.headers.items():
-                if track == VIDEO or self.audio:
-                    self.queue(config, start)
-        dts = max(self.last[kind] + 1, reader.offset + stamp)
+            reader.start_dts = start
+            reader.audio_synced = False
+            for track in (VIDEO, AUDIO):
+                if track in reader.headers and (track == VIDEO or self.audio):
+                    self.queue(bytearray(reader.headers[track]), start)
+            dts = start
+            self.last[VIDEO] = dts
+            pts = dts + cts
+            self.max_pts = pts if self.max_pts is None else max(self.max_pts, pts)
+            self.queue(tag, dts)
+            return
+
+        raw_dts = reader.offset + stamp
+        if kind == AUDIO and not reader.audio_synced:
+            # Skip pre-switch audio frames instead of compressing them to 1ms intervals.
+            if raw_dts < reader.start_dts:
+                return
+            reader.audio_synced = True
+
+        # Rebase cleanly if an encoder or loop resets/jumps timestamps wildly.
+        if self.last[kind] >= 0:
+            delta = raw_dts - self.last[kind]
+            if delta < -2000 or delta > 5000:
+                new_base = max(self.last[VIDEO] + self.frame_ms, self.last[AUDIO] + 21)
+                reader.offset = new_base - stamp
+                raw_dts = new_base
+                self.rebases += 1
+                log.warning("Timestamp discontinuity (%+dms on %s); rebased timeline.",
+                            delta, "video" if kind == VIDEO else "audio")
+
+        dts = max(self.last[kind] + 1, raw_dts)
         self.last[kind] = dts
         if kind == VIDEO:
-            self.max_pts = max(self.max_pts or 0, dts + cts)
+            pts = dts + cts
+            self.max_pts = pts if self.max_pts is None else max(self.max_pts, pts)
         self.queue(tag, dts)
 
     def flush(self):
-        try:
-            n = os.write(self.pipe.fileno(), self.pending)
+        while self.pending:
+            try:
+                n = os.write(self.pipe.fileno(), self.pending)
+            except BlockingIOError:
+                return
+            if n <= 0:
+                return
             del self.pending[:n]
             self.last_write = clock()
-        except BlockingIOError:
-            pass
 
 
 class Controller:
@@ -1510,11 +1867,15 @@ class Controller:
         self.live = self.brb = self.output = None
         self.name = self.client = self.blocked = None
         self.sample = self.low_since = self.good_since = self.deadline = None
+        self.wait_audio_since = None
         self.retry_live = self.retry_brb = self.retry_output = 0
         self.rate = 0
         self.observed = 0
         self.ready = False
         self.force_end = False
+        self.meta_checked = False
+        self.last_heartbeat = 0
+        self.last_brb_log = 0
 
     def close(self, role):
         worker = getattr(self, role)
@@ -1522,11 +1883,11 @@ class Controller:
             setattr(self, role, None)
             stop(worker.proc)
         if role == "live":
-            self.good_since = self.sample = None
+            self.good_since = self.sample = self.wait_audio_since = None
             self.rate = 0
 
     def finish(self, reason=None):
-        # Close the relay FIRST, even if OBS is in the middle of reconnecting.
+        # Close downstream relay FIRST so viewers disconnect right at timeout.
         self.close("output")
         if reason and self.client is not None:
             self.blocked = self.client
@@ -1535,12 +1896,51 @@ class Controller:
         self.close("live")
         self.state = "IDLE"
         self.name = self.client = self.low_since = self.deadline = None
+        self.meta_checked = False
         if reason:
             log.info("%s. Output closed. STANDBY for a new publisher.", reason)
 
+    def _check_metadata(self, reader):
+        if self.meta_checked or not reader.meta_info:
+            return
+        self.meta_checked = True
+        info = reader.meta_info
+        w = int(info.get("width", 0))
+        h = int(info.get("height", 0))
+        fps = info.get("framerate", 0)
+        ar = int(info.get("audiosamplerate", 0))
+        desc = []
+        mismatches = []
+        if w and h:
+            res = "%dx%d" % (w, h)
+            desc.append(res)
+            if res != TARGET_RES:
+                mismatches.append("res %s != %s" % (res, TARGET_RES))
+        if fps:
+            rfps = round(fps)
+            desc.append("%.2ffps" % fps)
+            if abs(rfps - TARGET_FPS) >= 2:
+                mismatches.append("fps %d != %d" % (rfps, TARGET_FPS))
+        if ar:
+            desc.append("%dHz" % ar)
+            if ar != TARGET_AUDIO_RATE:
+                mismatches.append("audio %dHz != %dHz" % (ar, TARGET_AUDIO_RATE))
+        if desc:
+            log.info("Desktop stream detected: %s", ", ".join(desc))
+        if mismatches:
+            log.warning("OBS vs BRB mismatch (%s). Update Menu 8 -> Option 4 for seamless transitions.",
+                        "; ".join(mismatches))
+
+    def _frame_ms(self, reader):
+        fps = reader.meta_info.get("framerate", 0)
+        if 15 <= fps <= 120:
+            return max(1, round(1000 / fps))
+        return DEFAULT_FRAME_MS
+
     def observe(self, now, found):
-        # Lock to one name for the session even if key checking is disabled.
         self.observed = now
+        if self.blocked is not None and self.blocked not in {v[0] for v in found.values()}:
+            self.blocked = None
         if self.state == "IDLE" and self.name not in found:
             self.name = next((k for k, v in found.items() if v[0] != self.blocked), None)
         entry = found.get(self.name)
@@ -1556,9 +1956,8 @@ class Controller:
             self.client = client
             self.retry_live = 0
         if not self.live and now >= self.retry_live:
-            self.live = Reader(PROBE + ["-rw_timeout", "5000000", "-rtmp_live", "live",
-                                        "-i", INPUT + "/" + self.name])
-            self.retry_live = now + 2
+            self.live = Reader("live-reader", LIVE_PROBE + ["-i", INPUT + "/" + self.name])
+            self.retry_live = now + 0.5
         frames = self.live.frames if self.live else 0
         prev = self.sample
         self.sample = (now, total, frames)
@@ -1566,7 +1965,6 @@ class Controller:
             if self.state == "LIVE" and self.low_since is None:
                 self.low_since = now
             return
-        # One real interval, no stale Nginx bandwidth average or cross-client deltas.
         start, before, previous_frames = prev
         self.rate = (total - before) * 8 / (1000 * max(0.01, now - start))
         video = frames > previous_frames
@@ -1593,22 +1991,34 @@ class Controller:
             return
         if self.state == "LIVE" and self.low_since is not None:
             grace = GRACE if self.client is not None else min(2, GRACE)
-            # Only count intervals actually measured low. A definite disconnect
-            # can use wall time without waiting for the next statistics poll.
             through = self.observed if self.client is not None else now
             if through - self.low_since >= grace - 0.001:
                 self.state = "BRB"
                 self.deadline = now + TIMEOUT
                 self.good_since = None
+                self.last_brb_log = now
                 log.info("BRB | missing video or low input (%.0f kbps). Timeout in %ds.", self.rate, TIMEOUT)
-        if self.state == "BRB" and not self.brb and now >= self.retry_brb:
-            self.brb = Reader(["-re", "-stream_loop", "-1", "-i", BRB_PATH], looping=True)
-            self.retry_brb = now + 1
+        if self.state == "BRB":
+            if not self.brb and now >= self.retry_brb:
+                self.brb = Reader("brb-reader", ["-re", "-fflags", "+genpts", "-stream_loop", "-1", "-i", BRB_PATH])
+                self.retry_brb = now + 1
+            if self.deadline is not None and now - self.last_brb_log >= 30:
+                self.last_brb_log = now
+                rem = max(0, int(self.deadline - now))
+                log.info("BRB active | input=%.0f kbps | timeout in %ds.", self.rate, rem)
+        elif self.state == "LIVE" and now - self.last_heartbeat >= 60:
+            self.last_heartbeat = now
+            qlen = len(self.output.pending) if self.output else 0
+            rebases = self.output.rebases if self.output else 0
+            lframes = self.live.frames if self.live else 0
+            log.info("LIVE heartbeat | bitrate=%.0f kbps | frames=%d | queue=%dB | rebases=%d",
+                     self.rate, lframes, qlen, rebases)
         if self.output:
             p = self.output
-            if (p.proc.poll() is not None or len(p.pending) > 8 * 1024 * 1024 or
+            if (p.proc.poll() is not None or len(p.pending) > MAX_PENDING_BYTES or
                     (p.pending and now - p.last_write > 5)):
-                log.warning("Relay output stopped or stalled. Retrying on a keyframe.")
+                log.warning("Relay output stopped or stalled (queue=%dB). Retrying on a keyframe.",
+                            len(p.pending))
                 self.close("output")
                 self.retry_output = now + 1
         for role in ("live", "brb"):
@@ -1617,46 +2027,63 @@ class Controller:
                 log.warning("No %s video for 8s. Reopening reader.", role)
                 self.close(role)
 
-    def packet(self, reader, kind, stamp, tag):
+    def packet(self, reader, kind, stamp, tag, is_config=False):
         now = clock()
         if self.deadline is not None and now >= self.deadline:
             return
-        keyframe = kind == VIDEO and tag[11] >> 4 == 1
+        keyframe = kind == VIDEO and not is_config and (tag[11] >> 4) == 1
         if reader is self.live:
             if self.state == "IDLE":
                 if not keyframe or self.rate < LOW:
                     return
+                if AUDIO not in reader.headers:
+                    if self.wait_audio_since is None:
+                        self.wait_audio_since = now
+                        return
+                    if now - self.wait_audio_since < AUDIO_WAIT_SEC:
+                        return
+                    log.warning("No AAC audio header after %.1fs; starting video-only output.", AUDIO_WAIT_SEC)
+                self.wait_audio_since = None
                 self.state = "LIVE"
                 self.low_since = None
+                self.last_heartbeat = now
+                self._check_metadata(reader)
                 log.info("LIVE | desktop video detected (%.0f kbps).", self.rate)
             elif self.state == "BRB":
                 if not keyframe or self.good_since is None or not self.sample:
                     return
-                if now - self.sample[0] > 1.5 or self.sample[0] - self.good_since + 0.001 < RECOVER:
+                if now - self.sample[0] > 2.5 or self.sample[0] - self.good_since + 0.001 < RECOVER:
                     return
-                # Continue BRB right up to a usable desktop keyframe, including on reconnect.
                 self.state = "LIVE"
                 self.deadline = self.low_since = self.good_since = None
+                self.last_heartbeat = now
                 self.close("brb")
+                self._check_metadata(reader)
                 log.info("LIVE | desktop restored (%.0f kbps).", self.rate)
         elif self.state != "BRB":
             return
+
         if not self.output:
             if not keyframe or now < self.retry_output:
                 return
-            self.output = Publisher(AUDIO in reader.headers)
-            log.info("Starting relay publisher.")
-        self.output.send(reader, kind, stamp, tag)
+            has_audio = AUDIO in reader.headers
+            self.output = Publisher(has_audio, metadata=reader.metadata, frame_ms=self._frame_ms(reader))
+            log.info("Starting relay publisher (audio=%s, meta=%s).",
+                     "yes" if has_audio else "no", "yes" if reader.metadata else "no")
+        self.output.send(reader, kind, stamp, tag, is_config=is_config)
 
     def pump(self):
         sources = {r.pipe: r for r in (self.live, self.brb) if r}
         out = self.output
         writers = [out.pipe] if out and out.pending else []
-        readable, writable, _ = select.select(list(sources), writers, [], 0.05)
-        if writable:
+        if not sources and not writers:
+            time.sleep(0.02)
+            return
+        readable, writable, _ = select.select(list(sources), writers, [], 0.02)
+        if writable and self.output:
             try:
-                out.flush()
-            except BrokenPipeError:
+                self.output.flush()
+            except (BrokenPipeError, OSError):
                 log.warning("Relay closed the output connection.")
                 self.close("output")
                 self.retry_output = clock() + 1
@@ -1667,12 +2094,20 @@ class Controller:
             try:
                 for packet in reader.packets():
                     self.packet(reader, *packet)
-            except (EOFError, ValueError) as exc:
+            except (EOFError, ValueError, OSError) as exc:
                 role = "live" if reader is self.live else "brb"
                 log.warning("%s reader ended (%s).", role, str(exc) or "EOF")
                 self.close(role)
                 if role == "live" and self.state == "LIVE" and self.low_since is None:
                     self.low_since = clock()
+        # Flush newly queued packets right away rather than waiting for the next poll cycle.
+        if self.output and self.output.pending:
+            try:
+                self.output.flush()
+            except (BrokenPipeError, OSError):
+                log.warning("Relay closed the output connection.")
+                self.close("output")
+                self.retry_output = clock() + 1
 
     def run(self, nginx):
         pending = None
@@ -1700,8 +2135,8 @@ class Controller:
                         if nginx:
                             with open("/tmp/failover.ready", "w") as marker:
                                 marker.write(str(os.getpid()))
-                        log.info("STANDBY ready | low=%d/%ds restore=%d/%ds timeout=%ds",
-                                 LOW, GRACE, RESTORE, RECOVER, TIMEOUT)
+                        log.info("STANDBY ready | low=%d/%ds restore=%d/%ds timeout=%ds buf=%dms",
+                                 LOW, GRACE, RESTORE, RECOVER, TIMEOUT, LIVE_BUFFER_MS)
                 pending = None
             if not pending and clock() >= next_poll:
                 next_poll = clock() + 1
@@ -1778,7 +2213,7 @@ else
     echo "Set a direct HTTP(S) BRB video URL or choose local in menu 8." >&2
     exit 1
 fi
-SIG=$(printf '%s\n' "$ID" "$RES" "$FPS" "$RATE" "v4" | sha256sum)
+SIG=$(printf '%s\n' "$ID" "$RES" "$FPS" "$RATE" "v5" | sha256sum)
 if [ "$(cat "$STAMP" 2>/dev/null || true)" != "$SIG" ] || ! validate_clip "$BRB"; then
     if [[ "$RAW_INPUT" == "$RAW" ]]; then
         echo "[FAILOVER] Downloading BRB video..."
@@ -1787,21 +2222,24 @@ if [ "$(cat "$STAMP" 2>/dev/null || true)" != "$SIG" ] || ! validate_clip "$BRB"
     fi
     echo "[FAILOVER] Preparing ${RES} ${FPS} fps H.264 and ${RATE} Hz AAC..."
     # Bound padded audio to the picture duration, including clips with short audio.
-    DURATION=$(ffprobe -v error -select_streams v:0 -show_entries stream=duration -of csv=p=0 "$RAW_INPUT")
+    DURATION=$(ffprobe -v error -select_streams v:0 -show_entries stream=duration -of csv=p=0 "$RAW_INPUT" | head -n 1 | tr -d ',\r ')
     if ! [[ "$DURATION" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-        DURATION=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$RAW_INPUT")
+        DURATION=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$RAW_INPUT" | head -n 1 | tr -d ',\r ')
     fi
     [[ "$DURATION" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "Cannot determine BRB duration." >&2; exit 1; }
-    AUDIO=(-map 0:v:0 -map 0:a:0 -af apad)
+    AUDIO=(-map 0:v:0 -map 0:a:0 -af "aresample=async=1:first_pts=0,apad")
     if [ -z "$(ffprobe -v error -select_streams a:0 -show_entries stream=index -of csv=p=0 "$RAW_INPUT")" ]; then
         AUDIO=(-f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=$RATE" -map 0:v:0 -map 1:a:0)
     fi
     W=${RES%x*}
     H=${RES#*x}
     GOP=$((10#$FPS * 2))
+    # Zero B-frames (-bf 0) + closed GOP + strict CFR prevents dangling reorder frames at BRB<->Live switches.
     ffmpeg -nostdin -y -hide_banner -loglevel error -xerror -i "$RAW_INPUT" "${AUDIO[@]}" \
         -vf "scale=$W:$H:force_original_aspect_ratio=decrease,pad=$W:$H:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=$FPS" \
-        -c:v libx264 -preset veryfast -profile:v main -pix_fmt yuv420p -x264-params repeat-headers=1 \
+        -vsync cfr -r "$FPS" \
+        -c:v libx264 -preset veryfast -profile:v main -pix_fmt yuv420p -bf 0 \
+        -x264-params repeat-headers=1:open-gop=0:scenecut=0 \
         -flags +cgop -b:v 2500k -maxrate 2500k -bufsize 5000k -g "$GOP" -keyint_min "$GOP" -sc_threshold 0 \
         -c:a aac -ar "$RATE" -ac 2 -b:a 128k -t "$DURATION" -movflags +faststart "$TEMP"
     validate_clip "$TEMP" || { echo "BRB validation failed" >&2; exit 1; }
@@ -1847,7 +2285,7 @@ apply_protection_bridge() {
         echo "Internal relay unavailable. No services changed."
         return 1
     fi
-    for opt in LOW_BITRATE RESTORE_BITRATE DROP_GRACE_SEC RECOVER_SEC CLOUD_BRB_TIMEOUT OBS_BRIDGE_FPS BRB_AUDIO_RATE; do
+    for opt in LOW_BITRATE RESTORE_BITRATE DROP_GRACE_SEC RECOVER_SEC CLOUD_BRB_TIMEOUT OBS_BRIDGE_FPS BRB_AUDIO_RATE LIVE_BUFFER_MS; do
         if ! [[ "${!opt}" =~ ^[0-9]+$ ]] || ! [ "${!opt}" -gt 0 ]; then
             echo "$opt must be a positive integer. Review menu 8."
             return 1
@@ -1856,6 +2294,10 @@ apply_protection_bridge() {
     if [ "$RESTORE_BITRATE" -lt "$LOW_BITRATE" ] || [ "$PORT_RTMP" = "$INTERNAL_RTMP_PORT" ] ||
        [ "$PORT_RTMP" = 8090 ] || [ "$APP_NAME" = vertical ]; then
         echo "Check restore >= low, a distinct public port, and a primary app other than vertical."
+        return 1
+    fi
+    if [ "$LIVE_BUFFER_MS" -lt 100 ] || [ "$LIVE_BUFFER_MS" -gt 3000 ]; then
+        echo "LIVE_BUFFER_MS must be between 100 and 3000 ms. Review menu 8 -> Option 4."
         return 1
     fi
     if [ "$CLOUD_BRB_TIMEOUT" -le "$RECOVER_SEC" ]; then
@@ -1882,7 +2324,7 @@ apply_protection_bridge() {
         -e "DROP_GRACE_SEC=$DROP_GRACE_SEC" -e "RECOVER_SEC=$RECOVER_SEC"
         -e "BRB_VIDEO_URL=$BRB_VIDEO_URL" -e "CLOUD_BRB_TIMEOUT=$CLOUD_BRB_TIMEOUT"
         -e "OBS_BRIDGE_RES=$OBS_BRIDGE_RES" -e "OBS_BRIDGE_FPS=$OBS_BRIDGE_FPS"
-        -e "BRB_AUDIO_RATE=$BRB_AUDIO_RATE" -v "$SCRIPT_DIR/data:/app/data"
+        -e "BRB_AUDIO_RATE=$BRB_AUDIO_RATE" -e "LIVE_BUFFER_MS=$LIVE_BUFFER_MS" -v "$SCRIPT_DIR/data:/app/data"
     )
     echo "Checking the bridge configuration and preparing the BRB video before switching..."
     if ! docker run --rm "${bridge_args[@]}" "$bridge" prepare; then
@@ -2016,18 +2458,110 @@ s.close()
         record_pass "IP Whitelist configured: ${ACCEPTED_IP}"
         local TARGET_NGINX_CONTAINER="cookie-rtmps"
         [ "$NOALBS_ENABLED" == "true" ] && TARGET_NGINX_CONTAINER="cookie-rtmps-failover"
-        local missing_ips=""
-        local NORMALIZED_IPS="${ACCEPTED_IP//,/ }"
-        for ip_entry in $NORMALIZED_IPS; do
-            [ -z "$ip_entry" ] && continue
-            if ! docker exec "$TARGET_NGINX_CONTAINER" grep -Fq "allow publish ${ip_entry};" /etc/nginx/nginx.conf 2>/dev/null; then
-                missing_ips="$missing_ips $ip_entry"
-            fi
-        done
-        if [ -z "$missing_ips" ]; then
-            record_pass "All whitelisted IPs/WireGuard subnets are loaded in ${TARGET_NGINX_CONTAINER} nginx.conf."
+        local WL_CHECK_OUT
+        if WL_CHECK_OUT=$(docker exec "$TARGET_NGINX_CONTAINER" python3 - "$ACCEPTED_IP" "$APP_NAME" "$NOALBS_ENABLED" << 'PY_WL_VERIFY'
+import ipaddress
+import pathlib
+import re
+import sys
+
+raw_accepted, app_name, protected = sys.argv[1], sys.argv[2], sys.argv[3] == "true"
+conf_path = pathlib.Path("/etc/nginx/nginx.conf")
+if not conf_path.exists():
+    print("nginx.conf not found")
+    sys.exit(1)
+
+expected = {"127.0.0.1"}
+for tok in raw_accepted.replace(",", " ").split():
+    tok = tok.strip()
+    if not tok:
+        continue
+    try:
+        if "/" in tok:
+            net = ipaddress.ip_network(tok, strict=False)
+            if net.prefixlen == 0:
+                print(f"invalid wildcard CIDR: {tok}")
+                sys.exit(1)
+            tok = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+        else:
+            tok = str(ipaddress.ip_address(tok))
+    except ValueError:
+        print(f"invalid ACCEPTED_IP token: {tok}")
+        sys.exit(1)
+    expected.add(tok)
+
+text = conf_path.read_text(encoding="utf-8", errors="ignore")
+apps = {}
+cur_app = None
+depth = 0
+app_depth = 0
+for raw_line in text.splitlines():
+    line = raw_line.split("#", 1)[0].strip()
+    if not line:
+        continue
+    if cur_app is None:
+        m = re.match(r"^application\s+([A-Za-z0-9_-]+)\s*\{", line)
+        if m:
+            cur_app = m.group(1)
+            apps[cur_app] = []
+            app_depth = depth
+    if cur_app is not None:
+        apps[cur_app].append(line)
+    depth += line.count("{") - line.count("}")
+    if cur_app is not None and depth <= app_depth:
+        cur_app = None
+
+check_apps = [app_name, "vertical"] if protected else [app_name]
+errors = []
+for aname in check_apps:
+    lines = apps.get(aname)
+    if not lines:
+        errors.append(f"missing application {aname}")
+        continue
+    allowed = []
+    deny_all = False
+    allow_all = False
+    for line in lines:
+        m = re.match(r"^allow\s+publish\s+([^;]+);$", line)
+        if m:
+            val = m.group(1).strip()
+            if val == "all":
+                allow_all = True
+            else:
+                allowed.append(val)
+        if re.match(r"^deny\s+publish\s+all;$", line):
+            deny_all = True
+    allowed_set = set(allowed)
+    allowed_cmp = allowed_set - {"172.16.0.0/12"} if "172.16.0.0/12" not in expected else allowed_set
+    if allow_all:
+        errors.append(f"{aname}: contains 'allow publish all;'")
+    if not deny_all:
+        errors.append(f"{aname}: missing 'deny publish all;'")
+    missing = sorted(expected - allowed_set)
+    extra = sorted(allowed_cmp - expected)
+    if missing:
+        errors.append(f"{aname}: missing {','.join(missing)}")
+    if extra:
+        errors.append(f"{aname}: stale extra {','.join(extra)}")
+
+if errors:
+    print("; ".join(errors))
+    sys.exit(1)
+print("OK")
+PY_WL_VERIFY
+        ); then
+            record_pass "Strict IP whitelist (exact entries + 'deny publish all;') verified in ${TARGET_NGINX_CONTAINER}."
         else
-            record_fail "Missing whitelist rules in ${TARGET_NGINX_CONTAINER} for:${missing_ips}"
+            record_fail "IP whitelist check failed in ${TARGET_NGINX_CONTAINER}: ${WL_CHECK_OUT:-unable to inspect nginx.conf}"
+        fi
+        if [ "$NOALBS_ENABLED" == "true" ]; then
+            local RELAY_BINDING
+            RELAY_BINDING=$(docker port cookie-rtmps 1935/tcp 2>/dev/null || true)
+            if [ "$RELAY_BINDING" == "127.0.0.1:${INTERNAL_RTMP_PORT}" ]; then
+                record_pass "Internal relay port ${INTERNAL_RTMP_PORT} is loopback-only (cannot bypass whitelist)."
+            else
+                record_fail "Internal relay binding '${RELAY_BINDING:-none}' is not loopback-only 127.0.0.1:${INTERNAL_RTMP_PORT}."
+            fi
         fi
     else
         record_pass "IP Whitelist is open (all source IPs allowed)."
@@ -2077,6 +2611,18 @@ s.close()
             record_pass "Zero-transcode failover watchdog (failover_controller.py) is active."
         else
             record_fail "Failover watchdog is not running in 'cookie-rtmps-failover'."
+        fi
+
+        if docker exec cookie-rtmps-failover sh -c '
+            grep -Fq "so_keepalive=" /etc/nginx/nginx.conf &&
+            grep -Fq "drop_idle_publisher" /etc/nginx/nginx.conf &&
+            grep -Fq "live_flv" /opt/failover-bridge/failover_controller.py &&
+            grep -Fq "rtmp_buffer" /opt/failover-bridge/failover_controller.py &&
+            ! grep -v "^[[:space:]]*#" /opt/failover-bridge/failover_controller.py | grep -Fq "h264_mp4toannexb"
+        ' 2>/dev/null; then
+            record_pass "Low-jitter ingest & native AVCC pass-through configuration verified."
+        else
+            record_fail "Failover bridge is missing low-jitter config (rebuild via Menu 8 -> Option 8)."
         fi
 
         if docker exec cookie-rtmps-failover curl -fsS http://127.0.0.1:8090/stat >/dev/null 2>&1; then
@@ -2468,7 +3014,7 @@ if p.exists():
     echo -e "Vertical stream:  rtmp://${DISPLAY_HOST}:${PORT_RTMP}/vertical"
     if [ "$NOALBS_ENABLED" == "true" ]; then
         echo -e "${CYAN}Disconnection Protection: ACTIVE (Zero-Transcode FFmpeg Failover)${NC}"
-        echo -e "  - OBS Match:  ${OBS_BRIDGE_RES} @ ${OBS_BRIDGE_FPS}fps (${BRB_AUDIO_RATE}Hz AAC, Keyframe=2s)"
+        echo -e "  - OBS Match:  ${OBS_BRIDGE_RES} @ ${OBS_BRIDGE_FPS}fps (${BRB_AUDIO_RATE}Hz AAC, Keyframe=2s, ${LIVE_BUFFER_MS}ms jitter buffer)"
         echo -e "  - BRB Video:  ./data/failover/brb.mp4 (prepared and verified)"
         echo -e "  - Trigger:    Publisher lost or < ${LOW_BITRATE} kbps for ${DROP_GRACE_SEC}s -> BRB | >= ${RESTORE_BITRATE} kbps for ${RECOVER_SEC}s + keyframe -> Live"
         echo -e "  - Timeout:    Stops BRB & ends stream cleanly after ${CLOUD_BRB_TIMEOUT}s"
@@ -2642,7 +3188,7 @@ while true; do
     echo -e "  RTMP Ingest:     rtmp://${DISPLAY_HOST}:${PORT_RTMP}/${APP_NAME}"
     echo -e "  Vertical Ingest: rtmp://${DISPLAY_HOST}:${PORT_RTMP}/vertical"
     if [ "$NOALBS_ENABLED" == "true" ]; then
-        echo -e "  BRB Protection:  ${GREEN}ENABLED${NC} [Zero-Transcode | ${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps | Timeout: ${CLOUD_BRB_TIMEOUT}s]"
+        echo -e "  BRB Protection:  ${GREEN}ENABLED${NC} [Zero-Transcode | ${OBS_BRIDGE_RES}@${OBS_BRIDGE_FPS}fps | ${LIVE_BUFFER_MS}ms buf | Timeout: ${CLOUD_BRB_TIMEOUT}s]"
     else
         echo -e "  BRB Protection:  ${RED}DISABLED${NC} (Pure RTMP/RTMPS Mode — No Failover Installed)"
     fi
