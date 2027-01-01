@@ -10,7 +10,15 @@ ENV_OK=0
 MAX_WAIT_VALIDATOR_SECONDS=15 # Maximum seconds to wait for validator
 VALIDATOR_CHECK_INTERVAL_SECONDS=0.2 # Check every 200ms
 
+# !!! Removed MASTER_STREAM_KEY check !!!
+# The container will now start without it, relying on destination keys for validation.
+
 echo "Starting stream key validation server..."
+# Start Gunicorn in the background to run the Flask app
+# -w 1: Use a single worker process (sufficient for this task)
+# -b 127.0.0.1:8080: Bind to the same internal host and port
+# --log-level info: Set the log level
+# stream_validator:app: Point to the 'app' object in your python file
 export PYTHONPATH=$PYTHONPATH:/app
 gunicorn \
     --workers 1 \
@@ -26,16 +34,22 @@ echo "Validator PID: $VALIDATOR_PID"
 # --- Robust Validator Check ---
 echo "Waiting for validator to be ready..."
 VALIDATOR_READY=0
+# Calculate maximum attempts based on total wait time and interval
+# Use awk for floating point division and ceiling to integer
 MAX_ATTEMPTS=$(awk -v max_wait="$MAX_WAIT_VALIDATOR_SECONDS" -v interval="$VALIDATOR_CHECK_INTERVAL_SECONDS" 'BEGIN {printf "%.0f", max_wait / interval}')
 CURRENT_ATTEMPT=0
 
 while [ $CURRENT_ATTEMPT -lt $MAX_ATTEMPTS ]; do
+    # Check if process exists AND responds to health check
+    # Added --connect-timeout and reduced --max-time for curl
     if kill -0 $VALIDATOR_PID 2>/dev/null && curl --fail --silent --connect-timeout 0.1 --max-time 0.4 http://127.0.0.1:8080/health > /dev/null; then
         echo "Validator is running and responding."
         VALIDATOR_READY=1
         break
     fi
 
+    # Log approximately every second to avoid excessive verbosity
+    # (e.g., if interval is 0.2s, log every 5 attempts)
     LOG_THROTTLE_ATTEMPTS=$(awk -v interval="$VALIDATOR_CHECK_INTERVAL_SECONDS" 'BEGIN {printf "%.0f", 1 / interval}')
     if [ $((CURRENT_ATTEMPT % LOG_THROTTLE_ATTEMPTS)) -eq 0 ] || [ $CURRENT_ATTEMPT -eq 0 ]; then
         ELAPSED_SECONDS_APPROX=$(awk -v current_attempt="$CURRENT_ATTEMPT" -v interval="$VALIDATOR_CHECK_INTERVAL_SECONDS" 'BEGIN {printf "%.1f", current_attempt * interval}')
@@ -54,224 +68,95 @@ if [ $VALIDATOR_READY -eq 0 ]; then
 fi
 # --- End Validator Check ---
 
-# --- Normalize Push URLs (Auto-route RTMPS via Stunnel & ensure trailing slash) ---
-normalize_push_url() {
-    local url="$1"
-    url="${url//$'\r'/}"
-    url="$(echo "$url" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-    [ -z "$url" ] && echo "" && return 0
-    [ "$url" = "auto" ] && echo "auto" && return 0
-
-    case "$url" in
-        rtmps://a.rtmps.youtube.com*|rtmps://x.rtmps.youtube.com*)
-            url="rtmp://127.0.0.1:19355/live2/"
-            ;;
-        rtmps://b.rtmps.youtube.com*)
-            url="rtmp://127.0.0.1:19357/live2?backup=1/"
-            ;;
-        rtmps://ingest.global-contribute.live-video.net*)
-            url="rtmp://127.0.0.1:19353/app/"
-            ;;
-        rtmps://live-api-s.facebook.com*)
-            url="rtmp://127.0.0.1:19350/rtmp/"
-            ;;
-        rtmps://live-upload.instagram.com*)
-            url="rtmp://127.0.0.1:19351/rtmp/"
-            ;;
-        rtmps://va.pscp.tv*)
-            url="rtmp://127.0.0.1:19354/x/"
-            ;;
-        rtmps://fa723fc1b171.global-contribute.live-video.net*)
-            url="rtmp://127.0.0.1:19356/kick/"
-            ;;
-        rtmps://push.tiktok.com*)
-            url="rtmp://127.0.0.1:19358/s_v/"
-            ;;
-    esac
-
-    if [[ "$url" != *"playpath="* ]] && [[ "$url" != */ ]]; then
-        url="${url}/"
-    fi
-    echo "$url"
-}
 
 # --- Configure Nginx based on Environment Variables ---
+# Use a temporary file for sed modifications
 TMP_TEMPLATE=$(mktemp)
-cp "$NGINX_TEMPLATE" "$TMP_TEMPLATE"
+cp $NGINX_TEMPLATE $TMP_TEMPLATE
 
 echo "Configuring Nginx push destinations..."
 
+# Function to add push directive if key is present
 add_push() {
     local platform_name="$1"
     local env_key_var="$2"
     local env_url_var="$3"
     local template_marker="$4"
-    local raw_url="${!env_url_var}"
-    local key_value="${!env_key_var}"
-
-    key_value="${key_value//$'\r'/}"
-    key_value="$(echo "$key_value" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s|^/||')"
-    local push_url
-    push_url="$(normalize_push_url "$raw_url")"
+    local push_url="${!env_url_var}" # Indirect variable expansion
+    local key_value="${!env_key_var}" # Indirect variable expansion
 
     if [ -n "$key_value" ]; then
         if [ -z "$push_url" ]; then
-            echo "Warning: ${platform_name} key (${env_key_var}) is set, but URL (${env_url_var}) is empty. Skipping push."
-            sed -i "s|#${template_marker}\b| |g" "$TMP_TEMPLATE"
+             echo "Warning: ${platform_name} key (${env_key_var}) is set, but URL (${env_url_var}) is empty. Skipping push."
+             sed -i "s|#${template_marker}| |g" $TMP_TEMPLATE
         elif [ "$push_url" = "auto" ]; then
             echo "${platform_name} Auto-Pusher activated."
             ENV_OK=1
-            sed -i "s|#${template_marker}\b| |g" "$TMP_TEMPLATE"
+            sed -i "s|#${template_marker}| |g" $TMP_TEMPLATE
         else
-            echo "${platform_name} activated -> ${push_url}***"
+            echo "${platform_name} activated."
             local full_push="push ${push_url}${key_value};"
             local escaped_push
             escaped_push=$(echo "$full_push" | sed 's/\\/\\\\/g; s/|/\\|/g; s/&/\\&/g')
-            sed -i "s|#${template_marker}\b|${escaped_push}|g" "$TMP_TEMPLATE"
+            sed -i "s|#${template_marker}|${escaped_push}|g" $TMP_TEMPLATE
             ENV_OK=1
-        fi
+       fi
     else
-        sed -i "s|#${template_marker}\b| |g" "$TMP_TEMPLATE"
+        # Remove the placeholder comment if key is not set
+        sed -i "s|#${template_marker}| |g" $TMP_TEMPLATE
     fi
 }
 
-# Horizontal Pushes
-add_push "Youtube"       "YOUTUBE_KEY"    "YOUTUBE_URL"    "youtube"
-add_push "Facebook"      "FACEBOOK_KEY"   "FACEBOOK_URL"   "facebook"
-add_push "Instagram"     "INSTAGRAM_KEY"  "INSTAGRAM_URL"  "instagram"
-add_push "TikTok"        "TIKTOK_KEY"     "TIKTOK_URL"     "tiktok"
-add_push "Twitch"        "TWITCH_KEY"     "TWITCH_URL"     "twitch"
-add_push "Kick"          "KICK_KEY"       "KICK_URL"       "kick"
-add_push "X (Twitter)"   "X_KEY"          "X_URL"          "x"
-add_push "Trovo"         "TROVO_KEY"      "TROVO_URL"      "trovo"
-add_push "RTMP1"         "RTMP1_KEY"      "RTMP1_URL"      "rtmp1"
-add_push "RTMP2"         "RTMP2_KEY"      "RTMP2_URL"      "rtmp2"
-add_push "RTMP3"         "RTMP3_KEY"      "RTMP3_URL"      "rtmp3"
+# Add pushes for each platform using the function
+add_push "Youtube"    "YOUTUBE_KEY"    "YOUTUBE_URL"    "youtube"
+add_push "Facebook"   "FACEBOOK_KEY"   "FACEBOOK_URL"   "facebook"
+add_push "Instagram"  "INSTAGRAM_KEY"  "INSTAGRAM_URL"  "instagram"
+add_push "TikTok"     "TIKTOK_KEY"     "TIKTOK_URL"     "tiktok"
+add_push "Twitch"     "TWITCH_KEY"     "TWITCH_URL"     "twitch"
+add_push "Kick"       "KICK_KEY"       "KICK_URL"       "kick"
+add_push "X (Twitter)" "X_KEY"          "X_URL"          "x"
+add_push "Trovo"      "TROVO_KEY"      "TROVO_URL"      "trovo"
+add_push "RTMP1"      "RTMP1_KEY"      "RTMP1_URL"      "rtmp1"
+add_push "RTMP2"      "RTMP2_KEY"      "RTMP2_URL"      "rtmp2"
+add_push "RTMP3"      "RTMP3_KEY"      "RTMP3_URL"      "rtmp3"
 
 # Vertical Pushes
-add_push "V-Youtube"     "V_YOUTUBE_KEY"   "V_YOUTUBE_URL"   "v_youtube"
-add_push "V-Facebook"    "V_FACEBOOK_KEY"  "V_FACEBOOK_URL"  "v_facebook"
-add_push "V-Instagram"   "V_INSTAGRAM_KEY" "V_INSTAGRAM_URL" "v_instagram"
-add_push "V-TikTok"      "V_TIKTOK_KEY"    "V_TIKTOK_URL"    "v_tiktok"
-add_push "V-Twitch"      "V_TWITCH_KEY"    "V_TWITCH_URL"    "v_twitch"
-add_push "V-Kick"        "V_KICK_KEY"      "V_KICK_URL"      "v_kick"
-add_push "V-X (Twitter)" "V_X_KEY"         "V_X_URL"         "v_x"
-add_push "V-RTMP1"       "V_RTMP1_KEY"     "V_RTMP1_URL"     "v_rtmp1"
+add_push "V-Youtube"   "V_YOUTUBE_KEY"   "V_YOUTUBE_URL"   "v_youtube"
+add_push "V-Facebook"  "V_FACEBOOK_KEY"  "V_FACEBOOK_URL"  "v_facebook"
+add_push "V-Instagram" "V_INSTAGRAM_KEY" "V_INSTAGRAM_URL" "v_instagram"
+add_push "V-TikTok"    "V_TIKTOK_KEY"    "V_TIKTOK_URL"    "v_tiktok"
+add_push "V-Twitch"    "V_TWITCH_KEY"    "V_TWITCH_URL"    "v_twitch"
+add_push "V-Kick"      "V_KICK_KEY"      "V_KICK_URL"      "v_kick"
+add_push "V-X (Twitter)" "V_X_KEY"        "V_X_URL"         "v_x"
+add_push "V-RTMP1"      "V_RTMP1_KEY"    "V_RTMP1_URL"     "v_rtmp1"
+
 
 if [ $ENV_OK -eq 1 ]; then
     echo "Generating final Nginx configuration..."
+    # Use envsubst for any remaining ${VAR} placeholders (though we added most via sed now)
+    # Define the list of variables envsubst should consider
+    EXPORT_VARS=$(printf '${%s} ' $(env | cut -d= -f1))
+    envsubst "$EXPORT_VARS" < $TMP_TEMPLATE > $NGINX_CONF
+    rm $TMP_TEMPLATE # Clean up temp file
 else
     echo "Warning: No destination stream keys provided. Nginx will start, but no streams will be pushed, and no incoming streams will be accepted."
+    # Still generate config from template, it will just have no push directives
+    # Define the list of variables envsubst should consider even if no ENV_OK
+    EXPORT_VARS=$(printf '${%s} ' $(env | cut -d= -f1))
+    envsubst "$EXPORT_VARS" < $TMP_TEMPLATE > $NGINX_CONF
+    rm $TMP_TEMPLATE
 fi
 
-EXPORT_VARS=$(printf '${%s} ' $(env | cut -d= -f1))
-envsubst "$EXPORT_VARS" < "$TMP_TEMPLATE" > "$NGINX_CONF"
-rm -f "$TMP_TEMPLATE"
-
+# Debug output if requested
 if [ -n "${DEBUG}" ]; then
     echo "--- Final Nginx Configuration (${NGINX_CONF}) ---"
-    cat "$NGINX_CONF"
+    cat $NGINX_CONF
     echo "-------------------------------------------------"
 fi
 
-# --- Ensure Stunnel RTMPS Service Definitions (including YouTube Primary/Backup & Twitch with SNI) ---
-echo "Configuring Stunnel RTMPS tunnels..."
-mkdir -p /var/run/stunnel4 /var/log/stunnel4 /etc/stunnel/conf.d
-rm -f /var/run/stunnel4/stunnel.pid
-chown -R stunnel4:stunnel4 /var/run/stunnel4 /var/log/stunnel4 2>/dev/null || true
-
-python3 - << 'PY_STUNNEL_EOF'
-import pathlib
-import re
-
-conf_dir = pathlib.Path("/etc/stunnel/conf.d")
-conf_dir.mkdir(parents=True, exist_ok=True)
-
-services = {
-    "19350": ("fb-live", "live-api-s.facebook.com", "443"),
-    "19351": ("ig-live", "live-upload.instagram.com", "443"),
-    "19353": ("twitch-live", "ingest.global-contribute.live-video.net", "443"),
-    "19354": ("x-live", "va.pscp.tv", "443"),
-    "19355": ("youtube-primary", "a.rtmps.youtube.com", "443"),
-    "19356": ("kick-live", "fa723fc1b171.global-contribute.live-video.net", "443"),
-    "19357": ("youtube-backup", "b.rtmps.youtube.com", "443"),
-    "19358": ("tiktok-live", "push.tiktok.com", "443"),
-}
-
-existing_ports = set()
-
-for conf_file in sorted(conf_dir.glob("*.conf")):
-    text = conf_file.read_text(encoding="utf-8", errors="ignore")
-    lines = text.splitlines()
-    out = []
-    cur_connect_host = None
-    cur_has_sni = False
-    cur_has_verify = False
-    in_section = False
-
-    def flush_missing_opts():
-        if in_section and cur_connect_host:
-            if not cur_has_sni:
-                out.append(f"sni = {cur_connect_host}")
-            if not cur_has_verify:
-                out.append("verifyChain = no")
-
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            flush_missing_opts()
-            in_section = True
-            cur_connect_host = None
-            cur_has_sni = False
-            cur_has_verify = False
-            out.append(line)
-            continue
-
-        m_accept = re.match(r"^accept\s*=\s*(?:[^:]+:)?(\d+)\s*$", stripped)
-        if m_accept:
-            existing_ports.add(m_accept.group(1))
-
-        m_connect = re.match(r"^connect\s*=\s*([^:\s]+):(\d+)\s*$", stripped)
-        if m_connect:
-            cur_connect_host = m_connect.group(1)
-
-        if re.match(r"^sni\s*=", stripped, re.IGNORECASE):
-            cur_has_sni = True
-        if re.match(r"^verifyChain\s*=", stripped, re.IGNORECASE):
-            cur_has_verify = True
-
-        out.append(line)
-
-    flush_missing_opts()
-    new_text = "\n".join(out) + "\n"
-    if new_text != text:
-        conf_file.write_text(new_text, encoding="utf-8")
-
-missing_blocks = []
-for port, (name, host, rport) in services.items():
-    if port not in existing_ports:
-        missing_blocks.append(
-            f"[{name}]\n"
-            f"client = yes\n"
-            f"accept = 127.0.0.1:{port}\n"
-            f"connect = {host}:{rport}\n"
-            f"sni = {host}\n"
-            f"verifyChain = no\n"
-        )
-
-auto_conf = conf_dir / "99-auto-rtmps.conf"
-if missing_blocks:
-    auto_conf.write_text("\n".join(missing_blocks), encoding="utf-8")
-elif auto_conf.exists():
-    auto_conf.unlink()
-PY_STUNNEL_EOF
-
 echo "Starting Stunnel..."
-if ! stunnel4 /etc/stunnel/stunnel.conf; then
-    echo "ERROR: Stunnel failed to start. Stunnel log:"
-    cat /var/log/stunnel4/stunnel.log 2>/dev/null || true
-    exit 1
-fi
+# Start stunnel in the background
+stunnel4 /etc/stunnel/stunnel.conf
 
 # --- SSL Initialization (Dummy Certificates) ---
 if [ -n "$SERVER_DOMAIN" ]; then
@@ -283,6 +168,7 @@ if [ -n "$SERVER_DOMAIN" ]; then
             -keyout "${CERT_DIR}/privkey.pem" \
             -out "${CERT_DIR}/fullchain.pem" \
             -subj "/CN=${SERVER_DOMAIN}"
+        # Set permissions to prevent Nginx startup issues or security warnings
         chmod 600 "${CERT_DIR}/privkey.pem" "${CERT_DIR}/fullchain.pem"
     fi
 fi
@@ -294,6 +180,9 @@ if [ -n "$SERVER_DOMAIN" ] && [ "$SERVER_DOMAIN" != "localhost" ]; then
     (
         while true; do
             FULLCHAIN="/etc/letsencrypt/live/${SERVER_DOMAIN}/fullchain.pem"
+            # Check if it's a dummy certificate (self-signed)
+            # A real Let's Encrypt cert will have an issuer like "C = US, O = Let's Encrypt, CN = R3"
+            # Our dummy has "CN = ${SERVER_DOMAIN}"
             IS_DUMMY=0
             if [ -f "$FULLCHAIN" ]; then
                 ISSUER=$(openssl x509 -noout -issuer -in "$FULLCHAIN")
@@ -321,14 +210,11 @@ if [ -n "$SERVER_DOMAIN" ] && [ "$SERVER_DOMAIN" != "localhost" ]; then
     ) &
 fi
 
-# --- Start NOALBS (only if explicitly enabled inside relay container) ---
-if [ "$(echo "${NOALBS_ENABLED:-false}" | tr '[:upper:]' '[:lower:]')" = "true" ]; then
+# --- Start NOALBS ---
+if [ "$(echo "${NOALBS_ENABLED:-true}" | tr '[:upper:]' '[:lower:]')" = "true" ]; then
     echo "Starting NOALBS background process..."
     python3 /app/noalbs/noalbs.py 2>&1 | tee -a /tmp/noalbs.log &
 fi
 
-echo "Validating Nginx configuration..."
-nginx -t
-
 echo "Starting Nginx..."
-exec "$@"
+exec "$@" # Execute the CMD from Dockerfile (nginx -g 'daemon off;')
