@@ -1,13 +1,11 @@
-worker_processes 1;
+worker_processes auto;
+rtmp_auto_push on;
+rtmp_auto_push_reconnect 1s;
 
-events {
-    worker_connections 2048;
-}
+events {}
 
 # Stream block for Port Fusion (SNI-based routing)
 stream {
-    tcp_nodelay on;
-
     map $ssl_preread_server_name $backend_name {
         ${SERVER_DOMAIN}  http_backend;
         default           rtmp_backend;
@@ -22,12 +20,8 @@ stream {
     }
 
     server {
-        listen 1935 so_keepalive=30s:10s:3;
+        listen 1935;
         proxy_pass $backend_name;
-        proxy_connect_timeout 15s;
-        proxy_timeout 12h;
-        proxy_buffer_size 64k;
-        proxy_socket_keepalive on;
         ssl_preread on;
     }
 }
@@ -75,8 +69,6 @@ http {
 
         # Internal Stats for localhost
         location /stat {
-            allow 127.0.0.1;
-            deny all;
             rtmp_stat all;
             rtmp_stat_stylesheet stat.xsl;
         }
@@ -90,7 +82,7 @@ http {
         ssl_certificate /etc/letsencrypt/live/${SERVER_DOMAIN}/fullchain.pem;
         ssl_certificate_key /etc/letsencrypt/live/${SERVER_DOMAIN}/privkey.pem;
 
-        # Hardened SSL Settings (Nginx 1.31.11 + OpenSSL 3.5 compatible)
+        # Hardened SSL Settings
         ssl_protocols TLSv1.3;
         ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256;
         ssl_prefer_server_ciphers off;
@@ -128,27 +120,21 @@ rtmp {
         listen 19352;
         chunk_size ${CHUNK_SIZE};
 
-        # Throughput and Buffer Optimization (YouTube & multi-stream safe)
-        ack_window 5000000;
-        max_message 16M;
+        # Throughput and Buffer Optimization for Upload Speeds
+        max_message 10M;
         out_queue 4096;
+        out_cork 8;
 
         # Stability and Security Enhancements
-        timeout 60s;
         ping 30s;
-        ping_timeout 15s;
-        drop_idle_publisher 60s;
+        ping_timeout 10s;
+        drop_idle_publisher 10s;
         deny play all;
 
         # Facebook Application
         application facebook {
             live on;
             record off;
-            meta copy;
-            interleave on;
-            wait_key on;
-            wait_video on;
-            push_reconnect 1s;
             on_publish http://127.0.0.1:8080/validate?key=$name;
             on_publish_done http://127.0.0.1:8080/publish_done;
             push ${FACEBOOK_URL}${FACEBOOK_KEY};
@@ -158,11 +144,6 @@ rtmp {
         application twitch {
             live on;
             record off;
-            meta copy;
-            interleave on;
-            wait_key on;
-            wait_video on;
-            push_reconnect 1s;
             on_publish http://127.0.0.1:8080/validate?key=$name;
             on_publish_done http://127.0.0.1:8080/publish_done;
             push ${TWITCH_URL}${TWITCH_KEY};
@@ -172,11 +153,6 @@ rtmp {
         application youtube {
             live on;
             record off;
-            meta copy;
-            interleave on;
-            wait_key on;
-            wait_video on;
-            push_reconnect 1s;
             on_publish http://127.0.0.1:8080/validate?key=$name;
             on_publish_done http://127.0.0.1:8080/publish_done;
             push ${YOUTUBE_URL}${YOUTUBE_KEY};
@@ -186,11 +162,6 @@ rtmp {
         application kick {
             live on;
             record off;
-            meta copy;
-            interleave on;
-            wait_key on;
-            wait_video on;
-            push_reconnect 1s;
             on_publish http://127.0.0.1:8080/validate?key=$name;
             on_publish_done http://127.0.0.1:8080/publish_done;
             push ${KICK_URL}${KICK_KEY};
@@ -200,11 +171,6 @@ rtmp {
         application x {
             live on;
             record off;
-            meta copy;
-            interleave on;
-            wait_key on;
-            wait_video on;
-            push_reconnect 1s;
             on_publish http://127.0.0.1:8080/validate?key=$name;
             on_publish_done http://127.0.0.1:8080/publish_done;
             push ${X_URL}${X_KEY};
@@ -214,14 +180,9 @@ rtmp {
         application ${APP_NAME} {
             live on;
             record off;
-            meta copy;
-            interleave on;
-            wait_key on;
-            wait_video on;
-            push_reconnect 1s;
             on_publish http://127.0.0.1:8080/validate?key=$name;
             on_publish_done http://127.0.0.1:8080/publish_done;
-
+            
             #youtube
             #facebook
             #instagram
@@ -239,11 +200,6 @@ rtmp {
         application vertical {
             live on;
             record off;
-            meta copy;
-            interleave on;
-            wait_key on;
-            wait_video on;
-            push_reconnect 1s;
             on_publish http://127.0.0.1:8080/validate?key=$name;
             on_publish_done http://127.0.0.1:8080/publish_done;
 
